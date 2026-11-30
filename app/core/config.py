@@ -76,6 +76,13 @@ class Settings(BaseSettings):
     OMS_INTERFACE_TYPE: str = "1"
     OMS_STATUS_METHOD_NAME: str = "fc_qp_status_feedback"
     OMS_ADDRESS_METHOD_NAME: str = "fc_qp_getDeliveryInfo"
+    # DEBUG-only OMS mock fallback: with DEBUG=true and OMS_MOCK_API_URL set,
+    # OMS calls try the configured OMS_API_URL first and fall back to this
+    # mock server (same HUB4 transport, signed with OMS_MOCK_APP_SECRET)
+    # whenever the primary call fails or returns no correct data. Never used
+    # when DEBUG=false.
+    OMS_MOCK_API_URL: str = ""
+    OMS_MOCK_APP_SECRET: str = ""
     # CORS
     ALLOWED_ORIGINS: List[str] = ["http://localhost:3000", "http://localhost:8080"]
 
