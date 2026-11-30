@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm.attributes import flag_modified
@@ -172,6 +172,108 @@ def _record_produced_item_and_maybe_complete(
                 "event_status": produced_oms_status, "shipments": None},
         countdown=PRODUCED_NOTIFY_DELAY_SECONDS,
     )
+
+
+_CANCEL_EVENT_STATUSES = ("order_cancelled", "order_item_canceled")
+
+
+def _cancel_channel_needs_delivery(session: Session, order: Order, source: str) -> bool:
+    """Decide whether the order_item_canceled echo should (re-)deliver the
+    cancel notification to *source*:
+
+    - delivered (PROCESSED) or in-flight (RECEIVED, incl. retries) -> no
+    - deliberately skipped by the cancel-path flags (SKIPPED marker) -> no
+    - FAILED (attempted, retries exhausted) or no log at all -> yes
+
+    The SKIPPED markers are written by ``OrderService.cancel_order`` when a
+    channel is gated off (OMS_CANCEL_NOTIFY_VFS / CONTENT_CANCEL_NOTIFY) so
+    those flags also block this echo back-fill."""
+    logs = session.exec(
+        select(WebhookLog).where(
+            WebhookLog.direction == WebhookDirection.OUTBOUND,
+            WebhookLog.source == source,
+            WebhookLog.order_id == order.order_id,
+            WebhookLog.event_status.in_(_CANCEL_EVENT_STATUSES),
+        )
+    ).all()
+    if any(
+        log.process_status in (WebhookProcessStatus.PROCESSED, WebhookProcessStatus.RECEIVED)
+        for log in logs
+    ):
+        return False
+    if any(log.process_status == WebhookProcessStatus.FAILED for log in logs):
+        return True
+    if any(log.process_status == WebhookProcessStatus.SKIPPED for log in logs):
+        return False
+    return True
+
+
+def _redeliver_cancel_notifications(
+    session: Session, order: Order, event_id: Optional[str],
+) -> List[str]:
+    """Guarantee the cancelled event reaches BOTH OMS and VFS unless a
+    channel was deliberately skipped by the cancel-path flags: for each
+    channel that still needs delivery (not delivered, not deliberately
+    skipped — see _cancel_channel_needs_delivery), create an outbound
+    WebhookLog and dispatch the notify task. Returns the channels that got
+    a fresh delivery (empty list = nothing to deliver)."""
+    redelivered: List[str] = []
+    oms_status = OMS_STATUS_MAP[OrderStatus.CANCELLED]
+    if _cancel_channel_needs_delivery(session, order, "OMS"):
+        oms_log = WebhookLog(
+            direction=WebhookDirection.OUTBOUND,
+            source="OMS",
+            order_id=order.order_id,
+            source_order_id=order.source_order_id,
+            store_order_id=order.store_order_id,
+            event_id=event_id,
+            event_status="order_cancelled",
+            payload={"orderNo": order.order_id, "status": oms_status, "shipments": []},
+            process_status=WebhookProcessStatus.RECEIVED,
+        )
+        session.add(oms_log)
+        session.commit()
+        session.refresh(oms_log)
+        notify_oms.delay(
+            webhook_log_id=oms_log.id,
+            order_id=order.order_id,
+            event_status=oms_status,
+            shipments=None,
+        )
+        redelivered.append("OMS")
+    if _cancel_channel_needs_delivery(session, order, "VFS"):
+        vfs_log = WebhookLog(
+            direction=WebhookDirection.OUTBOUND,
+            source="VFS",
+            order_id=order.order_id,
+            source_order_id=order.source_order_id,
+            store_order_id=order.store_order_id,
+            event_id=event_id,
+            event_status="order_cancelled",
+            payload={
+                "sourceOrderId": order.source_order_id,
+                "status": OrderStatus.CANCELLED.value,
+                "shipments": [],
+            },
+            process_status=WebhookProcessStatus.RECEIVED,
+        )
+        session.add(vfs_log)
+        session.commit()
+        session.refresh(vfs_log)
+        notify_vfs.delay(
+            webhook_log_id=vfs_log.id,
+            order_id=order.order_id,
+            event_status=OrderStatus.CANCELLED.value,
+            shipments=None,
+        )
+        redelivered.append("VFS")
+    if redelivered:
+        logger.info(
+            "[Webhook] Re-delivered cancel notification for order %s to: %s",
+            order.order_id,
+            ", ".join(redelivered),
+        )
+    return redelivered
 
 
 @router.post("/order-status", response_model=WebhookResponse)
@@ -370,14 +472,27 @@ async def receive_order_status(
         )
         return response
 
-    # OMS-initiated cancel already set this to CANCELLED; QPMN's echo
-    # confirming it is a harmless duplicate, not an invalid transition.
+    # OMS/VFS-initiated cancels already set this to CANCELLED; QPMN's echo
+    # confirming it is a harmless duplicate transition. Cancel notification
+    # delivery is decided by whether each channel already received one
+    # (delivered or in-flight), NOT by the transition: re-deliver to any
+    # channel that has not been notified yet (e.g. the cancel path skipped
+    # it, or its notification retries were exhausted).
     if order.status == OrderStatus.CANCELLED and new_status == OrderStatus.CANCELLED:
+        redelivered = _redeliver_cancel_notifications(session, order, x_qpmn_event_id)
         response = WebhookResponse(
             success=True,
-            message="Order already cancelled; order_item_canceled echo ignored",
+            message=(
+                "Order already cancelled; cancel notification re-delivered to: "
+                + ", ".join(redelivered)
+                if redelivered
+                else "Order already cancelled; order_item_canceled echo ignored "
+                     "(notifications already sent)"
+            ),
         )
-        inbound_log.process_status = WebhookProcessStatus.SKIPPED
+        inbound_log.process_status = (
+            WebhookProcessStatus.PROCESSED if redelivered else WebhookProcessStatus.SKIPPED
+        )
         inbound_log.details = json.dumps(response.model_dump())
         inbound_log.updated_at = datetime.now(timezone.utc)
         session.add(inbound_log)

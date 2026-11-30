@@ -1330,7 +1330,7 @@ def cancel_order(
             raise _siteflow_error(detail, "NotFound", 404)
 
         try:
-            order = order_service.cancel_order(session, order)
+            order = order_service.cancel_order(session, order, initiated_by="vfs")
         except OrderNotCancellableError:
             raise _siteflow_error(
                 f"Cannot cancel order with status '{order.status.value}'.",
