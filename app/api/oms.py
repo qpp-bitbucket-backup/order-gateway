@@ -292,7 +292,7 @@ def oms_cancel_order(
             )
 
         try:
-            order = order_service.cancel_order(session, order)
+            order = order_service.cancel_order(session, order, initiated_by="oms")
         except OrderNotCancellableError:
             raise _siteflow_error(
                 f"Cannot cancel order with status '{order.status.value}'.",

@@ -162,6 +162,9 @@ class Settings(BaseSettings):
     # Whether an OMS-initiated cancellation also pushes a "cancelled"
     # postback to VFS. Off by default.
     OMS_CANCEL_NOTIFY_VFS: bool = False
+    # Whether an internal cancellation (content-update recreate) notifies
+    # BOTH VFS and OMS. On by default.
+    CONTENT_CANCEL_NOTIFY: bool = True
     # Order status-change email notifications (SendGrid) — shorter retry
     # window than OMS/VFS postbacks: a delayed email is low-value, a lost
     # WARNING/ERROR one is not.
