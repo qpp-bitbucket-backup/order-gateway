@@ -137,9 +137,14 @@ class TestShipmentCancellableStatuses:
         session.add(order)
         session.commit()
 
+        # CONTENT_CANCEL_NOTIFY defaults to true, so a confirmed cancel
+        # dispatches notify_vfs/notify_oms — stub the tasks: CI pipelines
+        # have no AMQP broker (kombu OperationalError otherwise).
         with patch.object(order_service, "cancel_qpmn_shipment", return_value={"success": True}) as mock_shipment, \
              patch.object(order_service, "cancel_qpmn_order") as mock_order, \
-             patch("app.tasks.notifications.notify_order_status_email"):
+             patch("app.tasks.notifications.notify_order_status_email"), \
+             patch("app.services.order.notify_vfs"), \
+             patch("app.services.order.notify_oms"):
             order_service.cancel_order(session, order)
 
         mock_shipment.assert_called_once_with(order)
@@ -154,7 +159,9 @@ class TestShipmentCancellableStatuses:
 
         with patch.object(order_service, "cancel_qpmn_order", return_value={"success": True}) as mock_order, \
              patch.object(order_service, "cancel_qpmn_shipment") as mock_shipment, \
-             patch("app.tasks.notifications.notify_order_status_email"):
+             patch("app.tasks.notifications.notify_order_status_email"), \
+             patch("app.services.order.notify_vfs"), \
+             patch("app.services.order.notify_oms"):
             order_service.cancel_order(session, order)
 
         mock_order.assert_called_once_with(order)
@@ -182,8 +189,9 @@ class TestCancelOrderVfsNotification:
 
         with patch.object(order_service, "cancel_qpmn_order", return_value={"success": True}), \
              patch("app.tasks.notifications.notify_order_status_email"), \
-             patch("app.services.order.notify_vfs") as mock_vfs:
-            order_service.cancel_order(session, order)
+             patch("app.services.order.notify_vfs") as mock_vfs, \
+             patch("app.services.order.notify_oms"):
+            order_service.cancel_order(session, order, initiated_by="oms")
 
         assert order.status == OrderStatus.CANCELLED
         mock_vfs.delay.assert_not_called()
@@ -197,8 +205,9 @@ class TestCancelOrderVfsNotification:
         with patch.object(settings, "OMS_CANCEL_NOTIFY_VFS", True), \
              patch.object(order_service, "cancel_qpmn_order", return_value={"success": True}), \
              patch("app.tasks.notifications.notify_order_status_email"), \
-             patch("app.services.order.notify_vfs") as mock_vfs:
-            order_service.cancel_order(session, order)
+             patch("app.services.order.notify_vfs") as mock_vfs, \
+             patch("app.services.order.notify_oms"):
+            order_service.cancel_order(session, order, initiated_by="oms")
 
         assert order.status == OrderStatus.CANCELLED
         mock_vfs.delay.assert_called_once()
