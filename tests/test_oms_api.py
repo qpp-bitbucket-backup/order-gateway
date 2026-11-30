@@ -17,6 +17,7 @@ from app.core.auth_oms import verify_oms_auth
 from app.core.database import get_session
 from app.main import app
 from app.models.order import Order, OrderStatus
+from app.models.order_cancel_record import OrderCancelRecord
 from app.models.webhook_log import WebhookDirection, WebhookLog, WebhookProcessStatus
 from app.services.order import (
     OrderNotCancellableError,
@@ -134,6 +135,30 @@ class TestOMSCancelOrder:
         # order instead of cancelling the dead row.
         assert resp.status_code == 200
 
+    def test_cancelled_predecessor_is_excluded_on_redelivery(self, client_session):
+        # A redelivered sourceOrderId: the cancelled predecessor is not a
+        # live candidate, so the cancel lands on the successor instead of
+        # being rejected 409 "multiple active orders".
+        client, session = client_session
+        _add_order(session, order_id="ord-old", source_order_id="REDEL-1",
+                   status=OrderStatus.CANCELLED)
+        _add_order(session, order_id="ord-new", source_order_id="REDEL-1",
+                   status=OrderStatus.PROCESSING)
+
+        def _fake_cancel(session_arg, order, initiated_by=None):
+            assert order.order_id == "ord-new"
+            order.status = OrderStatus.CANCELLED
+            return order
+
+        with patch.object(oms_api.order_service, "cancel_order", side_effect=_fake_cancel):
+            resp = client.post("/api/oms/order/REDEL-1/cancel", json={"reason": "redo"})
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["order_id"] == "ord-new"
+        assert body["status"] == "cancelled"
+
     def test_already_cancelled_is_idempotent(self, client_session):
         client, session = client_session
         order = _add_order(session, order_id="ord-c", source_order_id="DONE-1",
@@ -148,6 +173,9 @@ class TestOMSCancelOrder:
         assert body["status"] == "cancelled"
         assert body["order_id"] == order.order_id
         cancel_mock.assert_not_called()
+        # No deferred-cancel row either: a pending record would auto-cancel
+        # a future redelivery of the same sourceOrderId.
+        assert session.exec(select(OrderCancelRecord)).all() == []
 
     def test_not_cancellable_maps_to_409(self, client_session):
         client, session = client_session
@@ -217,6 +245,39 @@ class TestOMSReturnOrder:
     def test_not_found(self, client_session):
         client, session = client_session
         resp = client.post("/api/oms/order/NOPE-1/return", json=RETURN_BODY)
+        assert resp.status_code == 404
+        assert resp.json()["error"]["name"] == "NotFound"
+
+    def test_cancelled_predecessor_is_excluded_on_redelivery(self, client_session):
+        # Redelivered sourceOrderId: the return targets the live successor,
+        # not the cancelled predecessor.
+        client, session = client_session
+        _add_order(session, order_id="ord-old2", source_order_id="REDEL-2",
+                   status=OrderStatus.CANCELLED)
+        _add_order(session, order_id="ord-new2", source_order_id="REDEL-2",
+                   status=OrderStatus.SHIPPED)
+
+        def _fake_return(session_arg, order, return_payload):
+            assert order.order_id == "ord-new2"
+            order.status = OrderStatus.RETURNING
+            return order
+
+        with patch.object(oms_api.order_service, "return_order", side_effect=_fake_return):
+            resp = client.post("/api/oms/order/REDEL-2/return", json=RETURN_BODY)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["order_id"] == "ord-new2"
+        assert body["status"] == "returning"
+
+    def test_only_cancelled_order_is_not_found(self, client_session):
+        # Cancelled orders are not live: a return for an id whose only order
+        # is cancelled reports "no active order" (404), not "not returnable".
+        client, session = client_session
+        _add_order(session, order_id="ord-cx", source_order_id="ONLYC-1",
+                   status=OrderStatus.CANCELLED)
+        resp = client.post("/api/oms/order/ONLYC-1/return", json=RETURN_BODY)
         assert resp.status_code == 404
         assert resp.json()["error"]["name"] == "NotFound"
 
