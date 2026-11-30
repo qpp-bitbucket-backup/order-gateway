@@ -11,11 +11,14 @@ from the clients table):
 
 ``source_order_id`` is not globally unique (cross-store collisions, and the
 artwork-update flow reuses an id after cancelling), so both endpoints look
-up ALL active orders for the id: exactly one → proceed, more than one →
-409 with the candidate list. With none, the cancel endpoint accepts the
-request as a deferred cancellation (200, recorded in order_cancel_list
-and applied when the order arrives), while the return endpoint 404s
-(returns need a shipped order, not an absent one).
+up ALL live orders for the id: exactly one → proceed, more than one → 409
+with the candidate list. Cancelled orders are not live — a redelivered
+sourceOrderId (predecessor cancelled, successor processing) resolves to
+the successor instead of turning ambiguous, and a cancel retried against
+an already-cancelled order stays idempotent. With none, the cancel
+endpoint accepts the request as a deferred cancellation (200, recorded in
+order_cancel_list and applied when the order arrives), while the return
+endpoint 404s (returns need a shipped order, not an absent one).
 
 Every inbound request is audited in ``webhook_logs`` (direction=inbound,
 source="OMS") — inserted before processing and finalized with the outcome
@@ -115,12 +118,16 @@ def _ambiguous_error(source_order_id: str, orders: List[Order]) -> HTTPException
 def _find_active_orders_by_source_order_id(
     session: Session, source_order_id: str
 ) -> List[Order]:
-    """All active orders carrying *source_order_id* (soft-deleted hidden)."""
+    """All live orders carrying *source_order_id*: soft-deleted rows hidden
+    and cancelled orders excluded, so a redelivered id (cancelled
+    predecessor + live successor) resolves to the successor instead of
+    turning the request ambiguous (409)."""
     return list(
         session.exec(
             select(Order).where(
                 Order.source_order_id == source_order_id,
                 Order.is_active.is_(True),
+                Order.status != OrderStatus.CANCELLED,
             )
         ).all()
     )
@@ -217,11 +224,12 @@ def oms_cancel_order(
     Cancel Order (OMS) - Cancels an order by sourceOrderId alone.
 
     Unlike the SiteFlow cancel endpoint this needs no source_account; OMS is
-    a cross-store system. When several active orders share the
+    a cross-store system. When several live orders share the
     sourceOrderId, the request is rejected with 409 listing the candidates.
-
-    Cancelling an already-cancelled order is idempotent (200, no side
-    effects) so OMS retries are always safe. A cancel for an order that
+    Cancelled orders are not live: a sourceOrderId redelivered after a
+    cancellation resolves to the new order, and cancelling an
+    already-cancelled order is idempotent (200, no side effects) so OMS
+    retries are always safe. A cancel for an order that
     has not arrived yet is likewise accepted (200): the request is
     recorded in order_cancel_list and applied automatically when the
     VFS-created order enters the publishing pipeline.
@@ -248,6 +256,30 @@ def oms_cancel_order(
         orders = _find_active_orders_by_source_order_id(session, source_order_id)
 
         if not orders:
+            # No live order. Distinguish an already-cancelled order
+            # (idempotent retry) from a cancel that arrived before the
+            # order did — the latter must not be answered with "already
+            # cancelled", the former must not enqueue a pending cancel
+            # that would kill a future redelivery of the same id.
+            cancelled = session.exec(
+                select(Order).where(
+                    Order.source_order_id == source_order_id,
+                    Order.is_active.is_(True),
+                    Order.status == OrderStatus.CANCELLED,
+                )
+            ).first()
+            if cancelled:
+                resp = OMSOrderActionResponse(
+                    success=True,
+                    message="Order already cancelled",
+                    order_id=cancelled.order_id,
+                    source_order_id=source_order_id,
+                    status=cancelled.status.value,
+                )
+                _finalize_inbound_log(session, inbound_log, ok=True, details=resp.model_dump(), order=cancelled)
+                _log_response(endpoint, resp.model_dump())
+                return resp
+
             # The cancel arrived before the order did (e.g. customer
             # cancelled in OMS before VFS's create request reached us) —
             # remember it so the publishing worker can cancel the order
@@ -270,20 +302,6 @@ def oms_cancel_order(
             raise _ambiguous_error(source_order_id, orders)
 
         order = orders[0]
-
-        # Idempotent: an already-cancelled order is reported as success so a
-        # retried cancel (e.g. lost response) never turns into an error.
-        if order.status == OrderStatus.CANCELLED:
-            resp = OMSOrderActionResponse(
-                success=True,
-                message="Order already cancelled",
-                order_id=order.order_id,
-                source_order_id=source_order_id,
-                status=order.status.value,
-            )
-            _finalize_inbound_log(session, inbound_log, ok=True, details=resp.model_dump(), order=order)
-            _log_response(endpoint, resp.model_dump())
-            return resp
 
         if request and request.reason:
             order_service.append_log(
