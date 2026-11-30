@@ -102,12 +102,14 @@ def build_headers(api_key: str, api_secret: str, method: str, path: str) -> dict
 `source_order_id` 並非全局唯一（跨店可能撞號；改圖流程取消後會重用同一 ID）：
 
 - 恰有 1 筆 active 訂單 → 執行取消
-- 0 筆 → 記錄延遲取消並返回 **200**（見下方「延遲取消」）
+- 0 筆 → 記錄延遲取消並返回 **200**（見下方「延遲取消」；若僅存在已 `cancelled` 的舊單，則冪等返回 200「Order already cancelled」，不寫入延遲取消記錄）
 - 多筆 → 409 Conflict，響應附候選列表 `candidates`（order_id / store_id / status），需人工核實
+
+**`cancelled` 的訂單不算 active**：同一 `sourceOrderId` 重送後（舊單已取消、新單處理中），查單只命中新單，直接對新單操作，不會因舊單而 409；軟刪除（`is_active=false`）的訂單同樣不可見。
 
 #### 處理邏輯
 
-1. 已是 `cancelled` → **冪等返回 200**（`message: "Order already cancelled"`，OMS 重試安全）
+1. 已是 `cancelled` → **冪等返回 200**（`message: "Order already cancelled"`，OMS 重試安全；不寫入延遲取消記錄，避免誤殺之後重送的新單）
 2. `shipped` → 409 Conflict（已進入生產/出貨流程，不可取消）
 3. 其他狀態 → 調用 QPMN cancel API，成功後訂單轉 `cancelled` 併發送狀態變更通知郵件；QPMN 失敗 → 404 NotFound
 
@@ -207,6 +209,8 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 > `isFullReturn=false` 且未提供 `items`（或 `items` 為空）→ 422 校驗錯誤。
 
 #### 處理邏輯
+
+查單規則同取消 API（`cancelled` / 軟刪除的訂單不算 active）：同一 `sourceOrderId` 重送後，退貨直接落在新單上；若僅存在已 `cancelled` 的舊單，視為找不到 active 訂單 → 404。
 
 1. **僅 `shipped` 狀態可發起退貨**，其他狀態 → 409 Conflict（響應附當前狀態）
 2. 已是 `returning` / `returncompleted` → **冪等返回 200**（`message: "Order return already requested"`）

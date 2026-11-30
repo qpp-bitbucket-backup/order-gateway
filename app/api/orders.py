@@ -1329,6 +1329,16 @@ def cancel_order(
             )
             raise _siteflow_error(detail, "NotFound", 404)
 
+        # Timeline entry identifying the cancellation initiator — mirrors the
+        # OMS cancel endpoint's "oms_cancel_requested" entry, so a VFS-originated
+        # cancellation is distinguishable from the generic "Order status updated
+        # to cancelled" entry. cancel_order commits it together with the
+        # outcome on every path (success, not-cancellable, QPMN failure).
+        order_service.append_log(
+            order, "vfs_cancel_requested",
+            "VFS requested cancellation",
+        )
+
         try:
             order = order_service.cancel_order(session, order, initiated_by="vfs")
         except OrderNotCancellableError:
