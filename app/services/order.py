@@ -1250,9 +1250,10 @@ class OrderService:
         ``success=true`` does the local order status change to RETURNING;
         otherwise the order stays SHIPPED. All results (request, response,
         success/failure) are appended to ``order.logs``. On success the
-        RETURNING status is also pushed to BOTH OMS and VFS as outbound
-        notifications (AIO QP-TC-698: OMS expects the async status event
-        even though it initiated the return; VFS learns the return started).
+        RETURNING status is pushed to OMS only as an outbound notification
+        (AIO QP-TC-698: OMS expects the async status event even though it
+        initiated the return). VFS is never notified of RETURNING /
+        RETURN_COMPLETED — same rule as the QPMN webhook handler.
 
         Raises:
             OrderNotReturnableError: If the order is not in SHIPPED status
@@ -1286,10 +1287,10 @@ class OrderService:
             session.refresh(order)
             enqueue_status_change_email(session, order, from_status, OrderStatus.RETURNING, level, return_msg)
 
-            # Notify both OMS and VFS of the returning transition (AIO
-            # QP-TC-698: OMS expects the async status event even though it
-            # initiated the return; VFS learns the return started — mirrors
-            # the order_return_completed webhook path notifying both).
+            # Notify OMS only of the returning transition (AIO QP-TC-698: OMS
+            # expects the async status event even though it initiated the
+            # return). VFS is never notified of RETURNING/RETURN_COMPLETED —
+            # same rule as the QPMN webhook handler (app/api/webhooks.py).
             oms_status = OMS_STATUS_MAP[OrderStatus.RETURNING]
             oms_outbound_log = WebhookLog(
                 direction=WebhookDirection.OUTBOUND,
@@ -1308,30 +1309,6 @@ class OrderService:
                 webhook_log_id=oms_outbound_log.id,
                 order_id=order.order_id,
                 event_status=oms_status,
-                shipments=None,
-            )
-
-            vfs_outbound_log = WebhookLog(
-                direction=WebhookDirection.OUTBOUND,
-                source="VFS",
-                order_id=order.order_id,
-                source_order_id=order.source_order_id,
-                store_order_id=order.store_order_id,
-                event_status="order_returning",
-                payload={
-                    "sourceOrderId": order.source_order_id,
-                    "status": OrderStatus.RETURNING.value,
-                    "shipments": [],
-                },
-                process_status=WebhookProcessStatus.RECEIVED,
-            )
-            session.add(vfs_outbound_log)
-            session.commit()
-            session.refresh(vfs_outbound_log)
-            notify_vfs.delay(
-                webhook_log_id=vfs_outbound_log.id,
-                order_id=order.order_id,
-                event_status=OrderStatus.RETURNING.value,
                 shipments=None,
             )
 
