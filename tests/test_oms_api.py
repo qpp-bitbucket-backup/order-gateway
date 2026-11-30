@@ -492,12 +492,13 @@ class TestReturnShipmentFromLogs:
         assert oms_service._return_shipment_from_logs(self._order_with_logs([])) is None
 
 
-class TestReturnOrderNotifiesOmsAndVfs:
-    """Service-level: the RETURNING transition dispatches outbound
-    notifications to both OMS and VFS (AIO QP-TC-698 — OMS expects the
-    async status event even though it initiated the return)."""
+class TestReturnOrderNotifiesOmsOnly:
+    """Service-level: the RETURNING transition dispatches an outbound
+    notification to OMS only (AIO QP-TC-698 — OMS expects the async status
+    event even though it initiated the return). VFS is never notified of
+    RETURNING/RETURN_COMPLETED, same rule as the QPMN webhook handler."""
 
-    def test_returning_dispatches_both_notifications(self):
+    def test_returning_dispatches_oms_only(self):
         from unittest.mock import MagicMock
         from app.services.order import order_service
 
@@ -531,7 +532,8 @@ class TestReturnOrderNotifiesOmsAndVfs:
 
             assert result.status == OrderStatus.RETURNING
             svc_oms.delay.assert_called_once()
-            svc_vfs.delay.assert_called_once()
+            # VFS is never part of the return flow.
+            svc_vfs.delay.assert_not_called()
 
             logs = session.exec(
                 select(WebhookLog).where(
@@ -544,7 +546,4 @@ class TestReturnOrderNotifiesOmsAndVfs:
             assert by_source["OMS"].payload == {
                 "orderNo": "ord-rn", "status": "returning", "shipments": [],
             }
-            assert by_source["VFS"].event_status == "order_returning"
-            assert by_source["VFS"].payload == {
-                "sourceOrderId": "RET-NOTIFY-1", "status": "returning", "shipments": [],
-            }
+            assert "VFS" not in by_source
