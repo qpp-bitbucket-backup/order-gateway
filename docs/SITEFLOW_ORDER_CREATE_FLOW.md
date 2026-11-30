@@ -288,6 +288,8 @@ QPMN POST /api/webhook/qpmn/order-status
 | `PRINTED`（後續組件） | printed | printed | —（狀態未變） | TI-65 單組件通知 |
 | `PRODUCED` | produced | — | info | 聚合狀態，僅通知 OMS |
 | `SHIPPED` | shipped | shipped（含物流資訊） | info | package_shipped 驅動 |
+| `RETURNING` | returning | — | warning | 退貨由 OMS 發起，VFS 不參與退貨流程（一律不推送） |
+| `RETURN_COMPLETED` | returncompleted | — | info | 同上；QPMN 退貨完成事件驅動 |
 | `CANCELLED` | cancelled* | cancelled* | warning | *僅 webhook 入口的取消會通知（直接取消 API 不通知 OMS/VFS，見取消流程文檔） |
 | `FAILED` / `ERRORED` | —（FAILED）/ error（ERRORED，事件驅動） | — | error | FAILED 為內部處理失敗，無 QPMN 事件 |
 
