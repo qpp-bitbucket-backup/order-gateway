@@ -16,7 +16,7 @@ from sqlmodel import Session, select
 from sqlalchemy.orm import attributes
 
 from app.models.notification import NotificationLevel
-from app.models.order import Order, OrderStatus, OrderType
+from app.models.order import Order, OrderStatus, OrderType, OMS_STATUS_MAP
 from app.models.address import Address, AddressType
 from app.tasks.orders import publish_order, _attach_addresses_to_order
 from app.services.file import file_service
@@ -31,7 +31,7 @@ from app.services.order_notifications import (
 from app.core.config import settings
 from app.core.sentry_alerts import ALERTS, capture_integration_alert
 from app.models.webhook_log import WebhookLog, WebhookDirection, WebhookProcessStatus
-from app.tasks.notifications import notify_vfs
+from app.tasks.notifications import notify_oms, notify_vfs
 
 logger = logging.getLogger(__name__)
 
@@ -939,6 +939,7 @@ class OrderService:
         self,
         session: Session,
         order: Order,
+        initiated_by: Optional[str] = None,
     ) -> Order:
         """
         Cancel an existing order.
@@ -949,6 +950,18 @@ class OrderService:
         ``success=true`` does the local order status change to CANCELLED.
         All results (request, response, success/failure) are appended to
         ``order.logs``.
+
+        Args:
+            initiated_by: Who requested the cancellation — ``"vfs"`` or
+                ``"oms"`` (the explicit cancel APIs); ``None`` for internal
+                cancels (e.g. the content-update recreate). Drives who gets
+                notified once QPMN confirms:
+                - ``"vfs"``: notify BOTH VFS and OMS
+                - ``"oms"``: notify OMS; VFS only when OMS_CANCEL_NOTIFY_VFS
+                - ``None``: notify BOTH VFS and OMS only when
+                  CONTENT_CANCEL_NOTIFY
+                QPMN-initiated cancels notify both via the webhook handler
+                instead and never pass through here.
 
         Raises:
             ValueError: If the order status does not allow cancellation, or
@@ -983,8 +996,23 @@ class OrderService:
             session.refresh(order)
             enqueue_status_change_email(session, order, from_status, OrderStatus.CANCELLED, level, cancel_msg)
 
-            # Optional VFS postback, see OMS_CANCEL_NOTIFY_VFS.
-            if settings.OMS_CANCEL_NOTIFY_VFS:
+            # Notify the other systems once QPMN confirms (QPMN-initiated
+            # cancels notify both through the webhook handler instead):
+            # - "vfs": always notify VFS and OMS
+            # - "oms": always notify OMS; VFS only when OMS_CANCEL_NOTIFY_VFS
+            # - None (internal, e.g. content-update recreate): notify BOTH
+            #   VFS and OMS only when CONTENT_CANCEL_NOTIFY
+            if initiated_by == "vfs":
+                notify_vfs_wanted = True
+            elif initiated_by == "oms":
+                notify_vfs_wanted = settings.OMS_CANCEL_NOTIFY_VFS
+            else:
+                notify_vfs_wanted = settings.CONTENT_CANCEL_NOTIFY
+            notify_oms_wanted = (
+                initiated_by in ("vfs", "oms") or settings.CONTENT_CANCEL_NOTIFY
+            )
+
+            if notify_vfs_wanted:
                 vfs_outbound_log = WebhookLog(
                     direction=WebhookDirection.OUTBOUND,
                     source="VFS",
@@ -1009,6 +1037,81 @@ class OrderService:
                     event_status=OrderStatus.CANCELLED.value,
                     shipments=None,
                 )
+            else:
+                # Flag-gated skip — write a SKIPPED marker so the QPMN
+                # order_item_canceled echo (webhook handler) knows this
+                # channel was deliberately not notified and must not be
+                # back-filled (see _redeliver_cancel_notifications).
+                vfs_skip_log = WebhookLog(
+                    direction=WebhookDirection.OUTBOUND,
+                    source="VFS",
+                    order_id=order.order_id,
+                    source_order_id=order.source_order_id,
+                    store_order_id=order.store_order_id,
+                    event_status="order_cancelled",
+                    payload={
+                        "sourceOrderId": order.source_order_id,
+                        "status": OrderStatus.CANCELLED.value,
+                        "shipments": [],
+                    },
+                    process_status=WebhookProcessStatus.SKIPPED,
+                    details=(
+                        "Cancel notification skipped by policy "
+                        f"(initiated_by={initiated_by or 'internal'})"
+                    ),
+                )
+                session.add(vfs_skip_log)
+                session.commit()
+
+            if notify_oms_wanted:
+                oms_status = OMS_STATUS_MAP[OrderStatus.CANCELLED]
+                oms_outbound_log = WebhookLog(
+                    direction=WebhookDirection.OUTBOUND,
+                    source="OMS",
+                    order_id=order.order_id,
+                    source_order_id=order.source_order_id,
+                    store_order_id=order.store_order_id,
+                    event_status="order_cancelled",
+                    payload={
+                        "orderNo": order.order_id,
+                        "status": oms_status,
+                        "shipments": [],
+                    },
+                    process_status=WebhookProcessStatus.RECEIVED,
+                )
+                session.add(oms_outbound_log)
+                session.commit()
+                session.refresh(oms_outbound_log)
+
+                notify_oms.delay(
+                    webhook_log_id=oms_outbound_log.id,
+                    order_id=order.order_id,
+                    event_status=oms_status,
+                    shipments=None,
+                )
+            else:
+                # Same flag-gated skip marker for the OMS channel.
+                oms_status = OMS_STATUS_MAP[OrderStatus.CANCELLED]
+                oms_skip_log = WebhookLog(
+                    direction=WebhookDirection.OUTBOUND,
+                    source="OMS",
+                    order_id=order.order_id,
+                    source_order_id=order.source_order_id,
+                    store_order_id=order.store_order_id,
+                    event_status="order_cancelled",
+                    payload={
+                        "orderNo": order.order_id,
+                        "status": oms_status,
+                        "shipments": [],
+                    },
+                    process_status=WebhookProcessStatus.SKIPPED,
+                    details=(
+                        "Cancel notification skipped by policy "
+                        f"(initiated_by={initiated_by or 'internal'})"
+                    ),
+                )
+                session.add(oms_skip_log)
+                session.commit()
 
             logger.info("[OrderService] Cancelled order %s", order.order_id)
             return order
@@ -1146,7 +1249,10 @@ class OrderService:
         Calls the QPMN return API first. Only when QPMN returns HTTP 200 with
         ``success=true`` does the local order status change to RETURNING;
         otherwise the order stays SHIPPED. All results (request, response,
-        success/failure) are appended to ``order.logs``.
+        success/failure) are appended to ``order.logs``. On success the
+        RETURNING status is also pushed to BOTH OMS and VFS as outbound
+        notifications (AIO QP-TC-698: OMS expects the async status event
+        even though it initiated the return; VFS learns the return started).
 
         Raises:
             OrderNotReturnableError: If the order is not in SHIPPED status
@@ -1179,6 +1285,55 @@ class OrderService:
             session.commit()
             session.refresh(order)
             enqueue_status_change_email(session, order, from_status, OrderStatus.RETURNING, level, return_msg)
+
+            # Notify both OMS and VFS of the returning transition (AIO
+            # QP-TC-698: OMS expects the async status event even though it
+            # initiated the return; VFS learns the return started — mirrors
+            # the order_return_completed webhook path notifying both).
+            oms_status = OMS_STATUS_MAP[OrderStatus.RETURNING]
+            oms_outbound_log = WebhookLog(
+                direction=WebhookDirection.OUTBOUND,
+                source="OMS",
+                order_id=order.order_id,
+                source_order_id=order.source_order_id,
+                store_order_id=order.store_order_id,
+                event_status="order_returning",
+                payload={"orderNo": order.order_id, "status": oms_status, "shipments": []},
+                process_status=WebhookProcessStatus.RECEIVED,
+            )
+            session.add(oms_outbound_log)
+            session.commit()
+            session.refresh(oms_outbound_log)
+            notify_oms.delay(
+                webhook_log_id=oms_outbound_log.id,
+                order_id=order.order_id,
+                event_status=oms_status,
+                shipments=None,
+            )
+
+            vfs_outbound_log = WebhookLog(
+                direction=WebhookDirection.OUTBOUND,
+                source="VFS",
+                order_id=order.order_id,
+                source_order_id=order.source_order_id,
+                store_order_id=order.store_order_id,
+                event_status="order_returning",
+                payload={
+                    "sourceOrderId": order.source_order_id,
+                    "status": OrderStatus.RETURNING.value,
+                    "shipments": [],
+                },
+                process_status=WebhookProcessStatus.RECEIVED,
+            )
+            session.add(vfs_outbound_log)
+            session.commit()
+            session.refresh(vfs_outbound_log)
+            notify_vfs.delay(
+                webhook_log_id=vfs_outbound_log.id,
+                order_id=order.order_id,
+                event_status=OrderStatus.RETURNING.value,
+                shipments=None,
+            )
 
             logger.info("[OrderService] Return requested for order %s", order.order_id)
             return order

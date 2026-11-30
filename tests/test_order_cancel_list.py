@@ -107,7 +107,7 @@ class TestOMSCancelMissingOrderDefersCancel:
         session.add(order)
         session.commit()
 
-        def _fake_cancel(session_arg, order):
+        def _fake_cancel(session_arg, order, initiated_by=None):
             order.status = OrderStatus.CANCELLED
             return order
 

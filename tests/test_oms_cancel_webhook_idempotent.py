@@ -1,9 +1,12 @@
 """When OMS initiates a cancellation (POST /api/oms/order/{source_order_id}/cancel),
-order-gateway moves the order to CANCELLED immediately and asks QPMN to
-cancel it too. QPMN's own order_item_canceled webhook then arrives after
+order-gateway moves the order to CANCELLED immediately, notifies per the
+cancel-path rules (OMS always; VFS per OMS_CANCEL_NOTIFY_VFS) and asks QPMN
+to cancel it too. QPMN's own order_item_canceled webhook then arrives after
 the fact, for an order that's already CANCELLED — that's a harmless echo,
-not an anomaly, so it should be acknowledged (success: true, SKIPPED) rather
-than going through the "Invalid transition" path (see app/api/webhooks.py).
+not an anomaly: it is acknowledged (success: true) instead of going through
+the "Invalid transition" path, and it must NOT re-deliver notifications the
+cancel path already handled (delivered or deliberately skipped — see
+_cancel_channel_needs_delivery in app/api/webhooks.py).
 """
 import hashlib
 import hmac
@@ -79,6 +82,23 @@ def _post_order_item_canceled(client: TestClient, event_id: str = "evt-cx-1") ->
 class TestCancelEchoIsIgnored:
     def test_cancelled_to_cancelled_is_acknowledged_not_invalid(self, client_session):
         client, session, mock_oms, mock_vfs = client_session
+
+        # Simulate the state the OMS-initiated cancel leaves behind: OMS
+        # was notified (processed delivery), VFS was deliberately skipped
+        # (OMS_CANCEL_NOTIFY_VFS off). The echo must not re-deliver either.
+        session.add(WebhookLog(
+            direction=WebhookDirection.OUTBOUND, source="OMS",
+            order_id="order-cx", source_order_id="SRC-CX",
+            store_order_id=STORE_ORDER_ID, event_status="order_cancelled",
+            payload={}, process_status=WebhookProcessStatus.PROCESSED,
+        ))
+        session.add(WebhookLog(
+            direction=WebhookDirection.OUTBOUND, source="VFS",
+            order_id="order-cx", source_order_id="SRC-CX",
+            store_order_id=STORE_ORDER_ID, event_status="order_cancelled",
+            payload={}, process_status=WebhookProcessStatus.SKIPPED,
+        ))
+        session.commit()
 
         resp = _post_order_item_canceled(client)
 

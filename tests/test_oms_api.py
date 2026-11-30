@@ -178,7 +178,7 @@ class TestOMSCancelOrder:
         _add_order(session, order_id="ord-ok", source_order_id="OK-1",
                    status=OrderStatus.PENDING)
 
-        def _fake_cancel(session_arg, order):
+        def _fake_cancel(session_arg, order, initiated_by=None):
             order.status = OrderStatus.CANCELLED
             return order
 
@@ -429,3 +429,61 @@ class TestReturnShipmentFromLogs:
     def test_no_log_entries_returns_none(self):
         from app.services.oms import oms_service
         assert oms_service._return_shipment_from_logs(self._order_with_logs([])) is None
+
+
+class TestReturnOrderNotifiesOmsAndVfs:
+    """Service-level: the RETURNING transition dispatches outbound
+    notifications to both OMS and VFS (AIO QP-TC-698 — OMS expects the
+    async status event even though it initiated the return)."""
+
+    def test_returning_dispatches_both_notifications(self):
+        from unittest.mock import MagicMock
+        from app.services.order import order_service
+
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            order = Order(
+                order_id="ord-rn", source_account="qpmn",
+                source_order_id="RET-NOTIFY-1", status=OrderStatus.SHIPPED,
+                store_id="527017773", store_order_id="25875",
+            )
+            session.add(order)
+            session.commit()
+
+            with patch("app.services.order.notify_oms") as svc_oms, \
+                 patch("app.services.order.notify_vfs") as svc_vfs, \
+                 patch("app.services.order.enqueue_status_change_email"), \
+                 patch.object(
+                     order_service, "return_qpmn_order",
+                     return_value={"success": True, "status_code": 200, "data": {}},
+                 ):
+                svc_oms.delay = MagicMock()
+                svc_vfs.delay = MagicMock()
+                result = order_service.return_order(
+                    session, order, return_payload={"reason": "damaged in transit"},
+                )
+
+            assert result.status == OrderStatus.RETURNING
+            svc_oms.delay.assert_called_once()
+            svc_vfs.delay.assert_called_once()
+
+            logs = session.exec(
+                select(WebhookLog).where(
+                    WebhookLog.direction == WebhookDirection.OUTBOUND,
+                    WebhookLog.order_id == "ord-rn",
+                )
+            ).all()
+            by_source = {log.source: log for log in logs}
+            assert by_source["OMS"].event_status == "order_returning"
+            assert by_source["OMS"].payload == {
+                "orderNo": "ord-rn", "status": "returning", "shipments": [],
+            }
+            assert by_source["VFS"].event_status == "order_returning"
+            assert by_source["VFS"].payload == {
+                "sourceOrderId": "RET-NOTIFY-1", "status": "returning", "shipments": [],
+            }
