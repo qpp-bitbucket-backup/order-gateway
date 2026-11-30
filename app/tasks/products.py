@@ -261,7 +261,14 @@ def sync_products_to_db(
                     skus_synced += 1
                         
             except Exception as e:
-                logger.error(f"Error syncing product {qpmn_product.get('productCode')}: {str(e)}")
+                # exc_info: for flush failures (e.g. unique-constraint hits
+                # during a query's autoflush) the real cause — constraint
+                # name, driver error, failing SQL — lives in the wrapped
+                # exception, which str(e) alone often obscures.
+                logger.error(
+                    f"Error syncing product {qpmn_product.get('name')}: {repr(e)}",
+                    exc_info=True,
+                )
                 # A failed flush (e.g. unique-constraint violation) leaves the
                 # session unusable; roll back so remaining products in this
                 # run can still be processed instead of failing one by one.
@@ -451,11 +458,15 @@ def fetch_product_retail_price(
     GET {QPMN_API_URL}/v2/storeProduct/{product_id}/resalePriceConfigs
 
     The response body wraps the config in ``{"success": true, "data": {...}}``.
-    Two shapes carry the price, checked in order:
+    Three shapes carry the price, checked in order:
     1. ``data.retailPriceString`` e.g. ``"CNY 35.4"`` — the trailing
        numeric part is extracted as float (35.4).
     2. ``data.strategy.setting.price`` e.g. 48.1 (SinglePricingSetting) —
        used when retailPriceString is absent (some environments omit it).
+    3. ``data.value`` with ``calculateStrategy: "fix"`` e.g. 0.35
+       (StoreProductPriceConfigByRevenue) — the price sits directly in
+       ``value``; only the "fix" (fixed-price) strategy is read, other
+       strategies may give ``value`` a different meaning.
 
     Args:
         product_id: QPMN product ID
@@ -501,10 +512,18 @@ def fetch_product_retail_price(
             setting_price = setting.get("price")
             if setting_price is not None:
                 return float(setting_price)
+            # StoreProductPriceConfigByRevenue with calculateStrategy "fix"
+            # carries the price directly in value (e.g. 0.35 CNY). Only the
+            # fixed-price strategy is read — other strategies may use value
+            # for something other than an absolute price.
+            if config.get("calculateStrategy") == "fix":
+                value = config.get("value")
+                if value is not None:
+                    return float(value)
         logger.warning(
             f"No retail price found for product {product_id}: "
-            f"retailPriceString and strategy.setting.price both absent; "
-            f"raw response: {str(data)[:500]}"
+            f"retailPriceString, strategy.setting.price and fix-strategy "
+            f"value all absent; raw response: {str(data)[:500]}"
         )
         return None
     except Exception as e:
@@ -586,14 +605,19 @@ def sync_sku_to_db(
             # Update updated_at with modifiedDate from QPMN if it's newer
             qpmn_modified = qpmn_sku.get("modifiedDate")
             if qpmn_modified:
-                # Convert timestamp (milliseconds or seconds) to datetime (timezone-naive to match DB)
                 if isinstance(qpmn_modified, (int, float)):
-                    # Handle both milliseconds and seconds timestamps
+                    # Handle both milliseconds and seconds timestamps. Keep
+                    # the value tz-aware UTC — the datetime columns require
+                    # timezone-aware values (naive ones are rejected at
+                    # flush: "Datetime values must have timezone
+                    # information").
                     if qpmn_modified > 1e12:  # milliseconds
-                        qpmn_modified_dt = datetime.fromtimestamp(qpmn_modified / 1000, tz=timezone.utc).replace(tzinfo=None)
+                        qpmn_modified_dt = datetime.fromtimestamp(qpmn_modified / 1000, tz=timezone.utc)
                     else:  # seconds
-                        qpmn_modified_dt = datetime.fromtimestamp(qpmn_modified, tz=timezone.utc).replace(tzinfo=None)
-                    # Only update if QPMN modifiedDate is newer
+                        qpmn_modified_dt = datetime.fromtimestamp(qpmn_modified, tz=timezone.utc)
+                    # Only update if QPMN modifiedDate is newer — both sides
+                    # are tz-aware UTC (SQLModel's UTCDateTime returns aware
+                    # values on read and rejects naive ones on write).
                     if qpmn_modified_dt > existing_sku.updated_at:
                         existing_sku.updated_at = qpmn_modified_dt
             if store_id:
@@ -634,7 +658,8 @@ def sync_sku_to_db(
         return True
         
     except Exception as e:
-        logger.error(f"Error syncing SKU {qpmn_sku.get('code')}: {str(e)}")
+        # QPMN SKU payloads carry the code under "name" (see sku_code above).
+        logger.error(f"Error syncing SKU {qpmn_sku.get('name')}: {str(e)}", exc_info=True)
         return False
 
 
