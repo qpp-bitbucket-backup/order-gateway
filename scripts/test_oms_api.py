@@ -12,7 +12,8 @@ Notes:
     - On success it REPLACES the addresses table rows for that orderNo
       (that is what the service does) — use a test order number if you
       don't want to touch real order addresses.
-    - DEBUG=true in .env switches the service to mock data (no HTTP call).
+    - DEBUG=true in .env (with OMS_MOCK_API_URL set) falls back to the mock
+      server when OMS_API_URL returns no correct data.
 """
 import argparse
 import json
@@ -164,7 +165,7 @@ def main():
     print(f"OMS_SOURCE_APP       = {settings.OMS_SOURCE_APP}")
     print(f"OMS_ADDRESS_METHOD   = {settings.OMS_ADDRESS_METHOD_NAME}")
     print(f"OMS_APP_SECRET       = {'***set***' if settings.OMS_APP_SECRET else '<MISSING>'}")
-    print(f"USE_MOCK (DEBUG)     = {__import__('app.services.oms', fromlist=['USE_MOCK']).USE_MOCK}")
+    print(f"OMS_MOCK_FALLBACK    = {oms_service._mock_fallback_enabled()}")
 
     if args.show_request:
         show_request(args.order_no)
