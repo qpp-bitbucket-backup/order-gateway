@@ -2120,7 +2120,7 @@ class OrderService:
         for entry in entries:
             if isinstance(entry, dict) and entry.get("productName") is not None:
                 return str(entry["productName"])
-        return ""
+        return "Not provided by VFS"
 
     def _convert_customize_to_product_design_data(
         self,
