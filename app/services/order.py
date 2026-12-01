@@ -1926,8 +1926,8 @@ class OrderService:
                 "storeProductId": sku.sku_id,
                 # Same JSON metafield the Open API builder carries: sku
                 # prefers the item description and falls back to the item
-                # sku; productName comes from the item's extraData (empty
-                # string when missing).
+                # sku; productName comes from the item's extraData
+                # (placeholder "Not provided by VFS" when missing).
                 "metadata": {
                     "sku": item.get("description") or item.get("sku") or "",
                     "productName": self._extract_product_name(item),
@@ -2060,7 +2060,7 @@ class OrderService:
                 # JSON metafield on the line item: sku prefers the item
                 # description (order_data.items[].description) and falls back
                 # to the item sku; productName comes from the item's
-                # extraData (empty string when missing).
+                # extraData (placeholder "Not provided by VFS" when missing).
                 "metadata": {
                     "sku": item.get("description") or item.get("sku") or "",
                     "productName": self._extract_product_name(item),
@@ -2113,7 +2113,9 @@ class OrderService:
         ``extraData`` arrives in either shape (VFS sends both): a list of
         arbitrary entries, or a single object (treated as a one-entry
         list). The first dict entry carrying a ``productName`` key wins;
-        returns an empty string when the key is missing from every entry.
+        returns the placeholder ``"Not provided by VFS"`` when the key is
+        missing from every entry (kept non-empty so QPMN-side consumers
+        and printed labels always show a traceable value).
         """
         extra = item.get("extraData")
         entries = [extra] if isinstance(extra, dict) else (extra or [])

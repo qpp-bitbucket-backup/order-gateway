@@ -141,7 +141,7 @@ def test_item_meta_data_extra_data_object_form_product_name():
     }
 
 
-def test_item_meta_data_falls_back_to_sku_and_empty_product_name():
+def test_item_meta_data_falls_back_to_sku_and_placeholder_product_name():
     contexts = [{
         # No description and no extraData productName
         "item": {"sku": "PC-123", "quantity": 1, "extraData": []},
@@ -151,7 +151,7 @@ def test_item_meta_data_falls_back_to_sku_and_empty_product_name():
     payload = _build(contexts=contexts)
     assert payload["items"][0]["metadata"] == {
         "sku": "PC-123",
-        "productName": "",
+        "productName": "Not provided by VFS",
     }
 
 

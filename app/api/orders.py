@@ -1313,14 +1313,28 @@ def cancel_order(
     """
     _log_request("PUT /order/cancel", {"source_account": source_account, "source_order_id": source_order_id})
     try:
-        # Find order by source account and source order ID
-        query = select(Order).where(
+        # Find order by source account and source order ID, preferring the
+        # LIVE order: a redelivered sourceOrderId (old order cancelled, new
+        # order processing) must resolve to the new order — .first() alone
+        # can hit either row. When no live order exists, fall back to any
+        # row so an already-cancelled order keeps yielding the historical
+        # 409 "status does not allow cancellation" instead of 404.
+        live_query = select(Order).where(
             (Order.source_account == source_account)
             & (Order.source_order_id == source_order_id)
+            & (Order.status != OrderStatus.CANCELLED)
         )
         if store_id:
-            query = query.where(Order.store_id == store_id)
-        order = session.exec(query).first()
+            live_query = live_query.where(Order.store_id == store_id)
+        order = session.exec(live_query).first()
+        if not order:
+            query = select(Order).where(
+                (Order.source_account == source_account)
+                & (Order.source_order_id == source_order_id)
+            )
+            if store_id:
+                query = query.where(Order.store_id == store_id)
+            order = session.exec(query).first()
 
         if not order:
             detail = (

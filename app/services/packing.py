@@ -7,7 +7,8 @@ and built during order validation (``tasks.orders.validate_order``):
    ``BRAND_LABEL_WIDTH_MM`` x ``BRAND_LABEL_HEIGHT_MM``. Fixed legal/
    marketing body plus two variable values from the line item —
    产品货号 (SKU: item description, falling back to the item sku) and
-   品名 (productName: item extraData productName, empty when missing) —
+   品名 (productName: item extraData productName, placeholder
+   "Not provided by VFS" when missing) —
    matching the QPMN line-item ``metadata`` conventions.
 
 2. Packing slip — one A4 packing list per order (PACKING LIST header,

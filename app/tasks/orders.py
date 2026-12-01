@@ -443,7 +443,8 @@ def _generate_packing_documents(session: Session, order: Order) -> None:
 
     Field conventions match the QPMN line-item metadata: SKU prefers the
     item description and falls back to the item sku; productName comes from
-    the item's extraData (empty when missing). Documents are auxiliary: a
+    the item's extraData (placeholder "Not provided by VFS" when missing).
+    Documents are auxiliary: a
     missing store_key, a generation failure or an upload failure is logged
     (order.logs) without failing the validation.
     """
@@ -644,12 +645,22 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
                 logger.error(f"[Celery] Order not found: {order_id}")
                 return False
 
-            # if not can_transition(order.status, OrderStatus.VALIDATED):
-            #     logger.error(
-            #         f"[Celery] Invalid state transition for order {order_id}: "
-            #         f"{order.status.value} -> {OrderStatus.VALIDATED.value}"
-            #     )
-            #     return False
+            # Never validate (and thereby revive) an order that moved on
+            # while publish_order's file processing was in flight — the
+            # dominant case: CANCELLED in PENDING (VFS/OMS/artwork-update
+            # recreate; CANCELLED is terminal). Every legitimate entry into
+            # this task (the publish chain, the OMS address-retry re-chain)
+            # runs with the order in PENDING, so anything else means the
+            # order was cancelled/failed out from under us and the task
+            # must not touch it again. Replaces the commented-out
+            # can_transition check that used to sit here.
+            if order.status != OrderStatus.PENDING:
+                logger.warning(
+                    "[Celery] Order %s is '%s' (not pending) — skipping validation "
+                    "so a cancelled order is never revived",
+                    order_id, order.status.value,
+                )
+                return False
 
             _append_order_log(order, "order_validating_started", "Order validating started by celery worker")
             session.add(order)
@@ -706,6 +717,12 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
                 _mark_order_failed(order_id,  "No delivery address returned by OMS")
                 return False
 
+            # Re-check right before the write: the order may have been
+            # cancelled (VFS/OMS/artwork-update recreate) while the OMS
+            # address fetch above was running.
+            if _cancelled_while_task_running(session, order, "order validation"):
+                return False
+
             validated_msg = "Order data validated"
             from_status, level = record_status_change(
                 order, OrderStatus.VALIDATED, "order_validated", validated_msg,
@@ -720,6 +737,11 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
             # order.files "label-{item_index}" / "packing-slip" keys.
             # Failures never block validation — documents are auxiliary.
             _generate_packing_documents(session, order)
+
+            # Packing documents can take a while — re-check before sending
+            # the dataready notifications to OMS/VFS and entering COOLING_OFF.
+            if _cancelled_while_task_running(session, order, "packing document generation"):
+                return False
 
             # Notify OMS/VFS of the dataready status ourselves — QPMN never
             # sends an order_item_* event for VALIDATED (confirmed with QPMN),
@@ -791,6 +813,10 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
             else:
                 cooling_off_seconds = client_service.get_cooling_off_seconds(order.store_id)
             if cooling_off_seconds > 0:
+                # Re-check before the write — the cancel may have landed
+                # while the dataready dispatches above were running.
+                if _cancelled_while_task_running(session, order, "cooling-off entry"):
+                    return False
                 # Snapshot the applied period on the order — the platform
                 # frontend reads it (plus the order_cooling_off log timestamp
                 # below) to render the countdown; kept after the period ends
@@ -962,6 +988,33 @@ def push_order(self, order_data: Dict[str, Any]) -> bool:
                     f"response: {json.dumps(result, ensure_ascii=False, default=str)}"
                 )
 
+                # The QPMN create call can take a while (plus 503 retries) —
+                # re-check before writing PROCESSING: a cancel that landed
+                # mid-call skipped the QPMN cancel (the order had no
+                # store_order_id yet), so QPMN may now hold an order this
+                # side considers cancelled.
+                if _cancelled_while_task_running(session, order, "QPMN order push"):
+                    # Persist the ids QPMN assigned so the created order
+                    # stays traceable/cancellable on the QPMN side, but leave
+                    # the status CANCELLED — it must not be revived.
+                    data = result.get("data", {})
+                    store_order_id = data.get("id") or data.get("externalId") or data.get("orderId")
+                    if not store_order_id and not isinstance(data, dict):
+                        store_order_id = result.get("orderId")
+                    if store_order_id:
+                        order.store_order_id = store_order_id
+                        order.store_order_item_ids = _extract_store_order_item_ids(data) or None
+                        _append_order_log(
+                            order, "qpmn_push_completed_after_cancel",
+                            "QPMN create succeeded after the order was cancelled; "
+                            f"store_order_id {store_order_id} recorded — the QPMN-side "
+                            "order needs cancellation/reconciliation",
+                            level=NotificationLevel.WARNING.value,
+                        )
+                        session.add(order)
+                        session.commit()
+                    return False
+
                 if success:
                     # Order pushed successfully - mark as processing
                     push_msg = "Order pushed to QPMN successfully"
@@ -1054,6 +1107,31 @@ def _append_order_log(
     order_service.append_log(order, action, message, level=level, worker=worker)
 
 
+def _cancelled_while_task_running(session: Session, order: Order, stage: str) -> bool:
+    """Re-check the order's persisted status right before a background task
+    writes a new status or dispatches notifications: the order may have been
+    cancelled while this task was running (file processing, OMS address
+    fetch, packing documents, the QPMN push call). CANCELLED is terminal — a
+    background task must never revive a cancelled order.
+
+    Reads the status with a scalar query (whose autoflush persists pending
+    work) instead of ``session.refresh`` so nothing in-flight is discarded.
+    Returns True (and logs) when the order is now CANCELLED — the caller
+    must stop without writing a new status.
+    """
+    current_status = session.exec(
+        select(Order.status).where(Order.order_id == order.order_id)
+    ).first()
+    if current_status == OrderStatus.CANCELLED:
+        logger.warning(
+            "[Celery] Order %s was cancelled while %s was running — stopping "
+            "without writing a new status",
+            order.order_id, stage,
+        )
+        return True
+    return False
+
+
 def _mark_order_failed(order_id: str, error_message: str):
     """Helper to mark an order as failed."""
     try:
@@ -1062,6 +1140,15 @@ def _mark_order_failed(order_id: str, error_message: str):
                 select(Order).where(Order.order_id == order_id)
             ).first()
             if order:
+                # CANCELLED is terminal — a background task's failure must
+                # never move a cancelled order back into the retryable
+                # FAILED state (and thereby the republish flow).
+                if order.status == OrderStatus.CANCELLED:
+                    logger.warning(
+                        "[Celery] Order %s is cancelled — not marking it FAILED",
+                        order_id,
+                    )
+                    return
                 failed_msg = f"Processing failed: {error_message}"
                 from_status, level = record_status_change(
                     order, OrderStatus.FAILED, "order_processing_failed", failed_msg,
