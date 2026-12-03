@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Tuple
 
 from sqlmodel import Session, select
+from sqlalchemy import func
 from sqlalchemy.orm import attributes
 
 from app.models.notification import NotificationLevel
@@ -506,19 +507,33 @@ class OrderService:
         order_data: Dict[str, Any],
         store_id: Optional[str] = None,
         order_type: OrderType = OrderType.BASE_CARD,
-        version: int = 1,
+        version: Optional[int] = None,
     ) -> Order:
         """
         Create a new order, persist it, and enqueue the Celery publish task.
 
-        *version* seeds ``Order.version``: recreated orders (artwork update)
-        inherit the cancelled order's version + 1 so the QPMN-facing
-        externalOrderNumber can carry a ``-vN`` suffix (QPMN keeps
-        externalOrderNumber unique even for cancelled orders).
+        *version* seeds ``Order.version``. An explicit value wins (recreated
+        orders pass the cancelled order's version + 1). ``None`` (the
+        default) auto-increments: the new order takes the highest version
+        among same-``source_order_id`` predecessors (store-scoped, any
+        status) plus one, so a design-change re-submission after a
+        cancellation lands on version N+1 and its QPMN-facing
+        externalOrderNumber gets a ``-vN`` suffix — QPMN keeps
+        externalOrderNumber unique even for cancelled orders. First
+        submissions (no predecessors) stay at version 1.
 
         Returns the newly created Order.
         """
         order_id = str(uuid.uuid4())
+
+        if version is None:
+            predecessor_query = select(func.max(Order.version)).where(
+                Order.source_order_id == source_order_id
+            )
+            if store_id:
+                predecessor_query = predecessor_query.where(Order.store_id == store_id)
+            max_version = session.exec(predecessor_query).first()
+            version = (max_version or 0) + 1
 
         # create_order sets the initial RECEIVED on the constructor (not via
         # record_status_change, which only fits transitions of a persisted
@@ -561,7 +576,7 @@ class OrderService:
         }
         publish_order.apply_async(args=[task_payload])
 
-        logger.info("[OrderService] Created order %s (source=%s)", order_id, source_order_id)
+        logger.info("[OrderService] Created order %s (source=%s, version=%s)", order_id, source_order_id, version)
         return order
 
     def update_order(
@@ -956,7 +971,9 @@ class OrderService:
                 ``"oms"`` (the explicit cancel APIs); ``None`` for internal
                 cancels (e.g. the content-update recreate). Drives who gets
                 notified once QPMN confirms:
-                - ``"vfs"``: notify BOTH VFS and OMS
+                - ``"vfs"``: notify VFS only — the cancelled event is never
+                  pushed to OMS (the cancellation came from the VFS side;
+                  an OMS-side push would confuse its order state)
                 - ``"oms"``: notify OMS; VFS only when OMS_CANCEL_NOTIFY_VFS
                 - ``None``: notify BOTH VFS and OMS only when
                   CONTENT_CANCEL_NOTIFY
@@ -998,7 +1015,8 @@ class OrderService:
 
             # Notify the other systems once QPMN confirms (QPMN-initiated
             # cancels notify both through the webhook handler instead):
-            # - "vfs": always notify VFS and OMS
+            # - "vfs": notify VFS only — OMS is never informed of a
+            #   VFS-initiated cancellation
             # - "oms": always notify OMS; VFS only when OMS_CANCEL_NOTIFY_VFS
             # - None (internal, e.g. content-update recreate): notify BOTH
             #   VFS and OMS only when CONTENT_CANCEL_NOTIFY
@@ -1009,7 +1027,7 @@ class OrderService:
             else:
                 notify_vfs_wanted = settings.CONTENT_CANCEL_NOTIFY
             notify_oms_wanted = (
-                initiated_by in ("vfs", "oms") or settings.CONTENT_CANCEL_NOTIFY
+                initiated_by == "oms" or settings.CONTENT_CANCEL_NOTIFY
             )
 
             if notify_vfs_wanted:

@@ -95,8 +95,10 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 | ⑥ 郵件通知 | `enqueue_status_change_email()` 派發 WARNING 級通知（CANCELLED 不在 `EMAIL_MUTED_STATUSES` 靜音集），收件人取決於該 client 的 `notification_config.warning` 配置；未配置則記錄 `skipped` | — |
 | ⑦ 成功響應 | 返回 `CancelledOrderResponse`：`{"success": true, "message": "Order cancelled successfully", "order_id": <內部訂單ID>}` | — |
 
-> **注意**：直接取消路徑（本入口）**不會**主動通知 OMS / VFS（無 `notify_oms` / `notify_vfs`），
-> 僅發送內部郵件通知。對外狀態通知只發生在 webhook 入口（見 §6）。
+> **注意**：直接取消路徑（本入口）通知策略（`initiated_by="vfs"`）：
+> **只推送 VFS postback**（`notify_vfs`），**絕不推送 OMS**（`notify_oms` 不派發，
+> 會寫入一條 `SKIPPED` 的 OMS 出站日誌標記，防止 QPMN `order_item_canceled`
+> 回顯時回填 OMS 通道）；另發送內部郵件通知。
 > 若 QPMN 在 API 取消後回推 `order_item_canceled` 事件，因訂單已處於終端狀態
 > `CANCELLED`（`CANCELLED → CANCELLED` 不是合法轉移），webhook 會以
 > `Invalid transition` 為由 SKIPPED，不會產生重複的對外通知（會觸發一條

@@ -175,6 +175,27 @@ def test_address_wraps_onto_multiple_lines(tmp_path, monkeypatch):
     assert len(lines) > len(_DEFAULT_TEMPLATE)
 
 
+def test_long_product_name_wraps_and_fully_renders(tmp_path):
+    # 品名超出标签宽度：CJK 按字符换行（拉丁按整词），两行以上时回收上边距；
+    # 品名本身不允许丢字符——换行只插换行符/丢行首空格。
+    long_name = "帕尼尼珍藏版超长品名测试卡片" * 2
+    text, _, _ = _render(tmp_path, product_name=long_name, sku="FGC006630")
+    joined = "".join(text.split())
+    assert long_name in joined
+
+
+def test_product_name_with_chars_outside_font_coverage_renders_rest(tmp_path):
+    # 品名含字体未覆盖的字符（emoji、CJK 扩展 B 区等）：
+    # 渲染不崩溃；字体覆盖的部分（BMP CJK / 拉丁）正常出现，
+    # 未覆盖字符以缺字形（空白）呈现——不断言缺字形细节，只钉住
+    # 可渲染部分与不崩溃行为，避免依赖宿主机字体集合。
+    name = "2026 Topps 🔥帕尼尼𠮷珍藏版"
+    text, _, _ = _render(tmp_path, product_name=name, sku="FGC006630")
+    assert "2026 Topps" in text
+    assert "帕尼尼" in text
+    assert "珍藏版" in text
+
+
 def test_helpers():
     assert label_filename("CN-TEST20260811-1_S1055552", 0) == "CN-TEST20260811-1_S1055552_label_1.pdf"
     # unsafe characters are replaced
