@@ -7,6 +7,7 @@ import json
 import logging
 import base64
 import httpx
+import re
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,85 @@ def _log_response(endpoint: str, response: dict):
 
 # Endpoint label for POST /api/order, reused in DEBUG request/response logs
 _POST_ORDER_ENDPOINT = "POST /order"
+
+# VFS submits base orders as "<OMS order no>_S<shipment id>" (e.g.
+# "UAT202612011126220001_S1000008"); the OMS order number is guaranteed to
+# contain no "-digit"/"_digit" tail, so the "_S<digits>" suffix is
+# unambiguous.
+_VFS_SHIPMENT_SUFFIX_RE = re.compile(r"^(.+)_S(\d+)$")
+
+
+def _strip_vfs_shipment_suffix(source_order_id: str) -> str:
+    """Return the main part of a VFS-submitted sourceOrderId.
+
+    Base orders are stored under the OMS order number (suffix stripped), so
+    design-change re-submissions (new shipment suffix, same OMS number) land
+    on the same source_order_id and duplicate detection compares the main
+    part. Parallel-card ids (matched by ``parse_parallel_card_id``) keep
+    their full id — the version and shipping segments are load-bearing. Ids
+    without a ``_S<digits>`` tail pass through unchanged; the raw submitted
+    id stays available inside ``order_data``.
+    """
+    if parse_parallel_card_id(source_order_id):
+        return source_order_id
+    match = _VFS_SHIPMENT_SUFFIX_RE.match(source_order_id)
+    return match.group(1) if match else source_order_id
+
+
+def _find_order_for_vfs_cancel(
+    session: Session,
+    source_account: str,
+    source_order_id: str,
+    store_id: Optional[str],
+) -> Optional[Order]:
+    """Resolve the cancel target for the VFS SiteFlow cancel endpoint.
+
+    Two-step lookup honouring the intake normalization
+    (``_strip_vfs_shipment_suffix``): current orders are stored under the
+    main part (legacy rows under the full id), so
+
+    1. try the id exactly as submitted — live rows first, cancelled rows
+       second (so an already-cancelled order keeps yielding the historical
+       409 "status does not allow cancellation" instead of 404);
+    2. when nothing matches, retry with the main part. A row found this way
+       must carry the submitted id in ``order_data["sourceOrderId"]`` (the
+       raw VFS submission with its shipment suffix is preserved there):
+       a mismatch means the requested shipment's order does not exist —
+       e.g. a design change created a new shipment order — and the cancel
+       must not touch the live order of another shipment, so the lookup
+       returns None (the endpoint reports 404 not found).
+    """
+    def _lookup(order_id: str, live_only: bool) -> Optional[Order]:
+        query = select(Order).where(
+            (Order.source_account == source_account)
+            & (Order.source_order_id == order_id)
+        )
+        if live_only:
+            query = query.where(Order.status != OrderStatus.CANCELLED)
+        if store_id:
+            query = query.where(Order.store_id == store_id)
+        return session.exec(query).first()
+
+    order = _lookup(source_order_id, live_only=True) or _lookup(source_order_id, live_only=False)
+    if order is not None:
+        return order
+
+    main_id = _strip_vfs_shipment_suffix(source_order_id)
+    if main_id == source_order_id:
+        return None
+    order = _lookup(main_id, live_only=True) or _lookup(main_id, live_only=False)
+    if order is None:
+        return None
+    submitted_id = (order.order_data or {}).get("sourceOrderId")
+    if submitted_id != source_order_id:
+        logger.info(
+            "[PUT /order/cancel] Order found via main part '%s' but its "
+            "order_data.sourceOrderId '%s' != requested '%s' — different "
+            "shipment, treating as not found",
+            main_id, submitted_id, source_order_id,
+        )
+        return None
+    return order
 
 
 # Mapping from internal OrderStatus to external status exposed via API.
@@ -309,11 +389,13 @@ def validate_order(
     # Perform validation logic
     validation_errors: list = []
 
-    # Check for duplicate source_order_id (CANCELLED/ERRORED orders are
-    # excluded — see order_service.check_duplicate).
+    # Check for duplicate source_order_id, comparing the main part of the
+    # submitted id (VFS "_S<shipment>" suffix stripped — same rule as
+    # submit_order, so validation predicts the submit outcome).
+    # CANCELLED/ERRORED orders are excluded — see order_service.check_duplicate.
     existing_order = order_service.check_duplicate(
         session,
-        source_order_id=request.orderData.sourceOrderId,
+        source_order_id=_strip_vfs_shipment_suffix(request.orderData.sourceOrderId),
         store_id=store_id,
     )
     if existing_order:
@@ -519,6 +601,16 @@ def submit_order(
     exists for this store, the API returns HTTP **400** with a SiteFlow-compatible
     error response.
 
+    **VFS shipment suffix:** VFS submits base orders as
+    `<OMS order no>_S<shipment id>` (e.g. `UAT202612011126220001_S1000008`).
+    The `_S<digits>` suffix is stripped at intake, so the order is stored
+    under the OMS order number (the "main part"; the raw submitted id stays
+    in `order_data`). Design-change re-submissions therefore compare the
+    main part: a new shipment id under an OMS number whose order is not yet
+    cancelled is rejected as a duplicate, while a cancelled predecessor
+    frees the id. Parallel-card ids (`aaaaaaa[-_]b_Sccccc`) keep their full
+    id — the version and shipping segments are load-bearing.
+
     **SKU validation:** Every item's `sku` must resolve to an active SKU in the
     client's store via its `source_sku` pattern (exact or regex match, same
     rule as POST /order/validate). Unresolvable SKUs yield HTTP **400** with a
@@ -572,10 +664,24 @@ def submit_order(
     if release_store_id:
         store_id = release_store_id
     try:
+        # VFS submits base orders as "<OMS order no>_S<shipment id>" —
+        # normalize to the main part so duplicate detection and the stored
+        # source_order_id both key on the OMS order number: a design-change
+        # re-submission (new shipment suffix, same OMS number) lands on the
+        # same id and is rejected while the old order is not cancelled.
+        # Parallel-card ids keep their full id; the raw submission stays in
+        # order_data.
+        source_order_id = _strip_vfs_shipment_suffix(request.orderData.sourceOrderId)
+        if source_order_id != request.orderData.sourceOrderId:
+            logger.info(
+                "[submit_order] VFS sourceOrderId '%s' normalized to main part '%s'",
+                request.orderData.sourceOrderId, source_order_id,
+            )
+
         # Check for duplicate (idempotency)
         existing_order = order_service.check_duplicate(
             session,
-            source_order_id=request.orderData.sourceOrderId,
+            source_order_id=source_order_id,
             store_id=store_id,
         )
         if existing_order:
@@ -731,11 +837,11 @@ def submit_order(
             if file_errors:
                 return _validation_failed(file_errors)
 
-        # Create order via service
+        # Create order via service (stored under the normalized main part)
         order = order_service.create_order(
             session,
             source_account=request.destination.name,
-            source_order_id=request.orderData.sourceOrderId,
+            source_order_id=source_order_id,
             destination=request.destination.model_dump(),
             order_data=request.orderData.model_dump(),
             store_id=store_id,
@@ -1301,6 +1407,13 @@ def cancel_order(
     Attempts to cancel an order that hasn't been completed or shipped.
     Only allows cancellation of orders belonging to the authenticated client's store.
 
+    **sourceOrderId resolution** (see ``_find_order_for_vfs_cancel``): the id
+    is matched exactly first (legacy rows store the full
+    ``<OMS no>_S<shipment>`` id); when nothing matches, the main part
+    (suffix stripped) is tried and the found order must carry the submitted
+    id in ``order_data.sourceOrderId`` — a mismatch (different shipment,
+    e.g. after a design change) is reported as not found.
+
     Error responses follow the HP SiteFlow API format:
     ``{"success": false, "error": {"message": "...", "name": "...", "code": 404}}``
 
@@ -1313,28 +1426,11 @@ def cancel_order(
     """
     _log_request("PUT /order/cancel", {"source_account": source_account, "source_order_id": source_order_id})
     try:
-        # Find order by source account and source order ID, preferring the
-        # LIVE order: a redelivered sourceOrderId (old order cancelled, new
-        # order processing) must resolve to the new order — .first() alone
-        # can hit either row. When no live order exists, fall back to any
-        # row so an already-cancelled order keeps yielding the historical
-        # 409 "status does not allow cancellation" instead of 404.
-        live_query = select(Order).where(
-            (Order.source_account == source_account)
-            & (Order.source_order_id == source_order_id)
-            & (Order.status != OrderStatus.CANCELLED)
-        )
-        if store_id:
-            live_query = live_query.where(Order.store_id == store_id)
-        order = session.exec(live_query).first()
-        if not order:
-            query = select(Order).where(
-                (Order.source_account == source_account)
-                & (Order.source_order_id == source_order_id)
-            )
-            if store_id:
-                query = query.where(Order.store_id == store_id)
-            order = session.exec(query).first()
+        # Two-step target resolution: exact id first, then the main part
+        # (current orders are stored under the OMS order number) with an
+        # order_data.sourceOrderId consistency check — see
+        # _find_order_for_vfs_cancel.
+        order = _find_order_for_vfs_cancel(session, source_account, source_order_id, store_id)
 
         if not order:
             detail = (

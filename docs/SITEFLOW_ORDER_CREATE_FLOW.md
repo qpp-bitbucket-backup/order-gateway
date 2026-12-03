@@ -290,7 +290,7 @@ QPMN POST /api/webhook/qpmn/order-status
 | `SHIPPED` | shipped | shipped（含物流資訊） | info | package_shipped 驅動 |
 | `RETURNING` | returning | — | warning | 退貨由 OMS 發起，VFS 不參與退貨流程（一律不推送） |
 | `RETURN_COMPLETED` | returncompleted | — | info | 同上；QPMN 退貨完成事件驅動 |
-| `CANCELLED` | cancelled* | cancelled* | warning | *僅 webhook 入口的取消會通知（直接取消 API 不通知 OMS/VFS，見取消流程文檔） |
+| `CANCELLED` | cancelled* | cancelled* | warning | *OMS 僅在 OMS 發起取消或 webhook 入口（CONTENT_CANCEL_NOTIFY）時收到；VFS 發起的取消不推 OMS。VFS postback 在 VFS/webhook 發起或 OMS_CANCEL_NOTIFY_VFS 時發送 |
 | `FAILED` / `ERRORED` | —（FAILED）/ error（ERRORED，事件驅動） | — | error | FAILED 為內部處理失敗，無 QPMN 事件 |
 
 ### 4.2 notify_oms / notify_vfs 任務（隊列 order_notifying）
