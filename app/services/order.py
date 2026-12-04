@@ -19,9 +19,9 @@ from sqlalchemy.orm import attributes
 from app.models.notification import NotificationLevel
 from app.models.order import Order, OrderStatus, OrderType, OMS_STATUS_MAP
 from app.models.address import Address, AddressType
-from app.tasks.orders import publish_order, _attach_addresses_to_order
+from app.tasks.orders import publish_order, _attach_addresses_to_order, _ADDRESS_FIELDS
 from app.services.file import file_service
-from app.services.sku_matching import find_sku_by_ref, resolve_design_files, find_parallel_card_sku
+from app.services.sku_matching import find_sku_by_ref, resolve_design_files, find_parallel_card_sku, design_file_key
 from app.services.client import client_service
 from app.services.address_mapping import get_state_code, to_iso_country_code
 from app.services.order_notifications import (
@@ -164,6 +164,17 @@ REPUBLISHABLE_STATUSES = {
     OrderStatus.FAILED,
 }
 
+# Statuses that allow a reorder via the platform API: production has
+# finished (or the goods are on their way back), so the order's design
+# files are already uploaded to the QPMN file library and its shipping
+# address is stored — both prerequisites a reorder reuses.
+REORDERABLE_PARENT_STATUSES = {
+    OrderStatus.PRODUCED,
+    OrderStatus.SHIPPED,
+    OrderStatus.RETURNING,
+    OrderStatus.RETURN_COMPLETED,
+}
+
 
 class OrderNotCancellableError(ValueError):
     """Raised when the order status does not allow cancellation (HTTP 409)."""
@@ -193,6 +204,16 @@ class QPMNReturnError(ValueError):
         self.qpmn_error = error
 
 
+class ReorderValidationError(ValueError):
+    """Raised when a reorder request fails data validation (HTTP 400)."""
+    pass
+
+
+class ReorderConflictError(ValueError):
+    """Raised when the computed reorder source_order_id is already taken (HTTP 409)."""
+    pass
+
+
 # Parallel-card sourceOrderId format: "aaaaaaa[-_]b_Sccccc" where "aaaaaaa" is
 # the associated base card order's sourceOrderId, "b" the version number and
 # "ccccc" the shipping number. The version separator is a hyphen or an
@@ -200,7 +221,6 @@ class QPMNReturnError(ValueError):
 #   "CN-TEST20260811-1_S1055552"  -> base "CN-TEST20260811"
 #   "IVAN-TEST-0004_1_S10098923"  -> base "IVAN-TEST-0004"
 _PARALLEL_CARD_RE = re.compile(r"^(.+)[-_](\d+)_S(.+)$")
-
 
 def parse_parallel_card_id(source_order_id: str) -> Optional[Tuple[str, str, str]]:
     """
@@ -508,6 +528,8 @@ class OrderService:
         store_id: Optional[str] = None,
         order_type: OrderType = OrderType.BASE_CARD,
         version: Optional[int] = None,
+        files: Optional[Dict[str, Any]] = None,
+        address_rows: Optional[List[Address]] = None,
     ) -> Order:
         """
         Create a new order, persist it, and enqueue the Celery publish task.
@@ -521,6 +543,17 @@ class OrderService:
         externalOrderNumber gets a ``-vN`` suffix — QPMN keeps
         externalOrderNumber unique even for cancelled orders. First
         submissions (no predecessors) stay at version 1.
+
+        *files* pre-populates ``order.files`` (rework orders reuse the
+        parent's QPMN file-library entries instead of re-downloading the
+        expired OSS URLs in items[].components[].path; publish_order skips
+        its download/upload block for REWORK).
+
+        *address_rows* inserts Address rows keyed to the new order_id in
+        the same commit (rework orders pre-place the copied/overridden
+        parent address so validate_order can skip the OMS fetch). Rows'
+        ``order_id`` is overwritten here — callers build them without
+        knowing the generated UUID.
 
         Returns the newly created Order.
         """
@@ -558,9 +591,15 @@ class OrderService:
             store_id=store_id,
             type=order_type,
         )
+        if files is not None:
+            order.files = files
         self.append_log(order, "order_created", received_msg, level=received_level.value)
 
         session.add(order)
+        if address_rows:
+            for row in address_rows:
+                row.order_id = order_id
+                session.add(row)
         session.commit()
         session.refresh(order)
         enqueue_status_change_email(
@@ -577,6 +616,276 @@ class OrderService:
         publish_order.apply_async(args=[task_payload])
 
         logger.info("[OrderService] Created order %s (source=%s, version=%s)", order_id, source_order_id, version)
+        return order
+
+    def create_reorder_order(
+        self,
+        session: Session,
+        *,
+        parent: Order,
+        selectors: Optional[List[Dict[str, Any]]] = None,
+        ship_to: Optional[Dict[str, Any]] = None,
+        created_by: str,
+    ) -> Order:
+        """
+        Create a reorder of *parent* — a new production order that reuses the
+        parent's QPMN file-library design files and shipping address.
+
+        Only BASE_CARD parents may be reworked: a rework order itself (or a
+        parallel card) is rejected with ReorderValidationError.
+
+        The new ``source_order_id`` is ``RE-{sequence}-{parent source_order_id}``
+        where the sequence is the highest existing value on that parent's
+        reorder chain — any status, soft-deleted included — plus one, so ids
+        are never reused even after cancellations.
+
+        *selectors* (list of ``{sourceItemId | itemIndex, quantity}`` dicts)
+        picks a subset of the parent's items; ``None``/empty reorders every
+        item at its original quantity. *ship_to* (VFS wire-format shipTo
+        dict) overrides the delivery address; without it the parent's stored
+        addresses are copied. Neither the parent's items nor its QPMN-pushed
+        state is modified.
+
+        Raises:
+            ReorderValidationError: item/quantity/file/address validation
+                failure (HTTP 400 from the platform endpoint).
+            ReorderConflictError: the computed source_order_id is already
+                taken by an active order (HTTP 409).
+
+        The created order enters the normal publish → validate → push
+        pipeline (publish_order skips its file download block for REWORK —
+        the pre-populated files ARE the design files — and validate_order
+        skips the OMS address fetch, whose orderNo would be the RE- id OMS
+        does not know).
+        """
+        if parent.type != OrderType.BASE_CARD:
+            raise ReorderValidationError(
+                f"Order with type '{parent.type.value}' cannot be reworked; "
+                "only base_card orders can be reworked"
+            )
+
+        # ① Root of the reorder chain: the parent base order itself.
+        root = parent.source_order_id
+
+        # ② Serialize concurrent reorders of the same root chain: the row
+        # lock is held until create_order's commit below, so a second
+        # request computing the sequence must wait and then sees this row.
+        lock_query = select(Order).where(Order.source_order_id == root).with_for_update()
+        if parent.store_id:
+            lock_query = lock_query.where(Order.store_id == parent.store_id)
+        else:
+            lock_query = lock_query.where(Order.store_id.is_(None))
+        session.exec(lock_query).all()
+
+        # ③ Sequence = max over the root's reorder chain (any status, soft
+        # deleted included — cancelled reorders never release their number)
+        # + 1.
+        seq_query = select(Order.source_order_id).where(Order.source_order_id.like("RE-%"))
+        if parent.store_id:
+            seq_query = seq_query.where(Order.store_id == parent.store_id)
+        else:
+            seq_query = seq_query.where(Order.store_id.is_(None))
+        chain_rows = session.exec(seq_query).all()
+        seq_pattern = re.compile(rf"^RE-(\d+)-{re.escape(root)}$")
+        max_seq = 0
+        for sid in chain_rows:
+            match = seq_pattern.match(sid or "")
+            if match:
+                max_seq = max(max_seq, int(match.group(1)))
+        sequence = max_seq + 1
+        new_source_order_id = f"RE-{sequence}-{root}"
+
+        duplicate = self.check_duplicate(session, new_source_order_id, store_id=parent.store_id)
+        if duplicate:
+            raise ReorderConflictError(
+                f"Source order id '{new_source_order_id}' is already taken by an active "
+                f"order (order_id='{duplicate.order_id}')"
+            )
+
+        # ④ Item subset (keeping the parent's ordering).
+        parent_items = (parent.order_data or {}).get("items") or []
+        selected: List[Tuple[int, Dict[str, Any], int]] = []
+        if selectors:
+            used_indexes: set = set()
+            for sel in selectors:
+                if sel.get("sourceItemId") is not None and sel.get("itemIndex") is not None:
+                    raise ReorderValidationError(
+                        "Exactly one of sourceItemId or itemIndex must be provided per item"
+                    )
+                if sel.get("sourceItemId") is not None:
+                    needle = str(sel["sourceItemId"])
+                    matched = next(
+                        (
+                            idx for idx, item in enumerate(parent_items)
+                            if item.get("sourceItemId") is not None
+                            and str(item.get("sourceItemId")) == needle
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        raise ReorderValidationError(
+                            f"No parent item with sourceItemId '{sel['sourceItemId']}'"
+                        )
+                elif sel.get("itemIndex") is not None:
+                    matched = int(sel["itemIndex"])
+                    if matched >= len(parent_items):
+                        raise ReorderValidationError(
+                            f"itemIndex {matched} is out of range (parent order has "
+                            f"{len(parent_items)} item(s))"
+                        )
+                else:
+                    raise ReorderValidationError(
+                        "Exactly one of sourceItemId or itemIndex must be provided per item"
+                    )
+                if matched in used_indexes:
+                    raise ReorderValidationError(
+                        f"Parent item {matched} is selected more than once"
+                    )
+                used_indexes.add(matched)
+                parent_qty = parent_items[matched].get("quantity") or 1
+                qty = int(sel.get("quantity") or 1)
+                if qty < 1 or qty > parent_qty:
+                    raise ReorderValidationError(
+                        f"Quantity {qty} for parent item {matched} must be between 1 and "
+                        f"the parent item's quantity ({parent_qty})"
+                    )
+                selected.append((matched, parent_items[matched], qty))
+            selected.sort(key=lambda entry: entry[0])
+        else:
+            for idx, item in enumerate(parent_items):
+                selected.append((idx, item, item.get("quantity") or 1))
+
+        if not selected:
+            raise ReorderValidationError("Parent order has no items to reorder")
+
+        # ⑤ order_data: deep copy with the new id, a subset of items, and
+        # reorder metadata. postbackAddress is dropped — reorder status
+        # changes are never posted back to VFS.
+        new_order_data: Dict[str, Any] = copy.deepcopy(parent.order_data or {})
+        new_order_data["sourceOrderId"] = new_source_order_id
+        new_order_data["postbackAddress"] = None
+        new_items: List[Dict[str, Any]] = []
+        new_files: Dict[str, Any] = {}
+        for new_index, (parent_index, parent_item, qty) in enumerate(selected):
+            new_item = copy.deepcopy(parent_item)
+            new_item["quantity"] = qty
+            new_items.append(new_item)
+
+            # Design files: reuse the parent's QPMN file-library entries.
+            # Reading uses the parent's item/index (exactly what the parent's
+            # own push consumed), writing re-keys for the new subset — both
+            # sides go through the shared design_file_key helpers, so items
+            # without sourceItemId (index-composite keys) remap correctly.
+            sku_ref = parent_item.get("sku")
+            if not sku_ref:
+                raise ReorderValidationError(
+                    f"Parent item {parent_index} has no sku and cannot be reworked"
+                )
+            sku = find_sku_by_ref(
+                session, sku_ref, active_only=False, match_internal_id=True,
+                store_id=parent.store_id,
+            )
+            if not sku:
+                raise ReorderValidationError(
+                    f"SKU '{sku_ref}' of parent item {parent_index} cannot be resolved"
+                )
+            item_files = resolve_design_files(
+                parent.files or {}, parent_item, sku.sku_id, parent_index
+            )
+            if not item_files:
+                raise ReorderValidationError(
+                    f"Parent order has no uploaded design files for item {parent_index} "
+                    f"(sku '{sku_ref}')"
+                )
+            new_files[design_file_key(new_item, sku.sku_id, new_index)] = copy.deepcopy(item_files)
+        new_order_data["items"] = new_items
+        if ship_to:
+            shipments = new_order_data.get("shipments") or []
+            if shipments and isinstance(shipments[0], dict):
+                shipments[0] = copy.deepcopy(shipments[0])
+                shipments[0]["shipTo"] = copy.deepcopy(ship_to)
+            new_order_data["shipments"] = shipments
+        new_order_data["rework"] = {
+            "root": root,
+            "sequence": sequence,
+            "parent_order_id": parent.order_id,
+            "parent_source_order_id": parent.source_order_id,
+            "parent_store_order_id": parent.store_order_id,
+            "full": not bool(selectors),
+            "created_by": created_by,
+        }
+
+        # ⑥ Address rows, keyed to the new order_id by create_order.
+        address_rows: List[Address] = []
+        parent_address_rows = session.exec(
+            select(Address).where(Address.order_id == parent.order_id)
+        ).all()
+        if ship_to:
+            address_rows.append(Address(
+                country=ship_to.get("isoCountry") or ship_to.get("country"),
+                state=ship_to.get("state"),
+                city=ship_to.get("town"),
+                address1=ship_to.get("address1"),
+                address2=ship_to.get("address2"),
+                postcode=ship_to.get("postcode"),
+                first_name=ship_to.get("name"),
+                phone=ship_to.get("phone"),
+                email=ship_to.get("email"),
+                company=ship_to.get("companyName"),
+                type=AddressType.DELIVERY,
+            ))
+            parent_billing = next(
+                (a for a in parent_address_rows if a.type == AddressType.BILLING), None
+            )
+            if parent_billing is not None:
+                address_rows.append(Address(
+                    **{field: getattr(parent_billing, field) for field in _ADDRESS_FIELDS},
+                    type=AddressType.BILLING,
+                ))
+        else:
+            if not any(a.type == AddressType.DELIVERY for a in parent_address_rows):
+                raise ReorderValidationError(
+                    "Parent order has no stored delivery address to copy"
+                )
+            for row in parent_address_rows:
+                address_rows.append(Address(
+                    **{field: getattr(row, field) for field in _ADDRESS_FIELDS},
+                    type=row.type,
+                ))
+
+        # ⑦ Create — single atomic commit covers the order row, files and
+        # address rows; publish_order picks it up from there.
+        order = self.create_order(
+            session,
+            source_account=parent.source_account,
+            source_order_id=new_source_order_id,
+            destination=copy.deepcopy(parent.destination) or {"name": parent.source_account},
+            order_data=new_order_data,
+            store_id=parent.store_id,
+            order_type=OrderType.REWORK,
+            files=new_files,
+            address_rows=address_rows,
+        )
+
+        rework_msg = (
+            f"Rework of order {parent.source_order_id} (root {root}, sequence {sequence}) "
+            f"created via platform API by user '{created_by}'"
+        )
+        self.append_log(
+            order, "order_rework_created", rework_msg, worker="platform_api",
+            extra={
+                "rework_sequence": sequence,
+                "rework_root": root,
+                "parent_order_id": parent.order_id,
+            },
+        )
+        session.add(order)
+        session.commit()
+
+        logger.info(
+            "[OrderService] Created rework %s of parent %s (root=%s, sequence=%s)",
+            order.order_id, parent.order_id, root, sequence,
+        )
         return order
 
     def update_order(

@@ -28,6 +28,7 @@ class OrderType(str, Enum):
     """Order type enumeration."""
     BASE_CARD = "base_card"
     PARALLEL_CARD = "parallel_card"
+    REWORK = "rework"
 
 
 # Order state machine - defines valid status transitions
@@ -330,7 +331,7 @@ class Order(BaseModel, table=True):
     )
     type: OrderType = Field(
         default=OrderType.BASE_CARD,
-        description="Order type: base card or parallel card",
+        description="Order type: base card, parallel card, or rework",
         sa_column=Column(
             SAEnum(OrderType, values_callable=lambda x: [e.value for e in x], name="ordertype"),
             nullable=False,

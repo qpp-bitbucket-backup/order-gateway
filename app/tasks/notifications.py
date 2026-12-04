@@ -13,7 +13,7 @@ from app.core.rabbitmq import QUEUE_ORDER_NOTIFYING
 from app.core.sentry_alerts import ALERTS, capture_integration_alert
 from app.models.client import Client
 from app.models.notification import NotificationEmailLog, NotificationLevel
-from app.models.order import Order, OrderStatus
+from app.models.order import Order, OrderStatus, OrderType
 from app.models.webhook_log import WebhookLog, WebhookProcessStatus
 from app.services.email import email_service
 from app.services.email_templates import render_order_status_email
@@ -87,6 +87,21 @@ def notify_oms(
                 session.commit()
                 _capture_notify_alert("oms", "ORDER_NOT_FOUND", order_id, webhook_log_id=webhook_log_id)
                 return False
+
+            # Rework orders never notify OMS (business rule): every status
+            # change of a rework — dataready, QPMN webhook echoes, cancel
+            # redelivery, anything — stops here, with the outbound log left
+            # as a SKIPPED audit trail. This guard sits in the task (the
+            # single funnel every OMS dispatch goes through), so no caller
+            # needs its own check.
+            if order.type == OrderType.REWORK:
+                log.process_status = WebhookProcessStatus.SKIPPED
+                log.details = "Rework orders never notify OMS"
+                log.updated_at = datetime.now(timezone.utc)
+                session.add(log)
+                session.commit()
+                logger.info("[Celery] OMS notify skipped for rework order %s", order_id)
+                return True
 
             result = oms_service.update_order_status(
                 order=order,
@@ -223,6 +238,21 @@ def notify_vfs(
                 session.commit()
                 _capture_notify_alert("vfs", "ORDER_NOT_FOUND", order_id, webhook_log_id=webhook_log_id)
                 return False
+
+            # Rework orders never notify VFS (business rule): every status
+            # change of a rework stops here, with the outbound log left as
+            # a SKIPPED audit trail. This guard sits in the task (the single
+            # funnel every VFS dispatch goes through), so no caller needs
+            # its own check — and the SKIPPED marker also keeps the cancel
+            # redelivery logic from ever resurrecting it.
+            if order.type == OrderType.REWORK:
+                log.process_status = WebhookProcessStatus.SKIPPED
+                log.details = "Rework orders never notify VFS"
+                log.updated_at = datetime.now(timezone.utc)
+                session.add(log)
+                session.commit()
+                logger.info("[Celery] VFS notify skipped for rework order %s", order_id)
+                return True
 
             result = vfs_service.send_status_postback(
                 order=order,

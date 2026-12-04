@@ -262,6 +262,41 @@ def publish_order(self, order_data: Dict[str, Any]) -> bool:
             enqueue_status_change_email(session, order, from_status, OrderStatus.PENDING, level, publish_msg)
             logger.info(f"[Celery] Order {order_id} status updated to PENDING")
 
+            # Rework orders ship with their design files pre-populated from
+            # the parent order's QPMN file-library entries (see
+            # order_service.create_reorder_order): the parent's
+            # items[].components[].path URLs are 24h-expiring OSS pre-signed
+            # links, long dead by rework time, so there is nothing to
+            # download or upload here — skip straight to validation.
+            if order.type == OrderType.REWORK:
+                if not order.files:
+                    _mark_order_failed(
+                        order_id, "Rework order has no reusable design files"
+                    )
+                    return False
+                _append_order_log(
+                    order,
+                    "rework_files_reused",
+                    "Rework order: reusing design files uploaded by the parent order",
+                )
+                session.add(order)
+                session.commit()
+                logger.info(
+                    "[Celery] Rework order %s: reusing %d parent design file entry(ies)",
+                    order_id,
+                    len(order.files),
+                )
+                # Chain to validate_order (same payload shape as the
+                # publish chain below).
+                task_payload = {
+                    "order_id": order.order_id,
+                    "source_order_id": order.source_order_id,
+                    "status": order.status.value,
+                    "created_at": order.created_at.isoformat() if order.created_at else None,
+                }
+                validate_order.apply_async(args=[task_payload])
+                return True
+
             uploaded_files: Dict = {}
             products = order.order_data.get("items", [])
             store_id = order.store_id
@@ -674,8 +709,27 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
             # base order's stored addresses when present, otherwise ask OMS
             # with the base prefix. Either way the rows are re-keyed onto this
             # order so the push payload lookup finds them.
+            # Rework orders ship to a copy of the parent order's address (or
+            # the shipTo override) stored at creation — OMS does not know the
+            # RE-{n}-{root} orderNo at all, so no fetch happens.
             try:
-                if order.type == OrderType.PARALLEL_CARD:
+                if order.type == OrderType.REWORK:
+                    rows = session.exec(
+                        select(Address).where(Address.order_id == order.order_id)
+                    ).all()
+                    addresses = {
+                        "delivery": next(
+                            (a for a in rows if a.type == AddressType.DELIVERY), None
+                        ),
+                        "billing": next(
+                            (a for a in rows if a.type == AddressType.BILLING), None
+                        ),
+                    }
+                    logger.info(
+                        f"[Celery] Rework order {order_id}: using pre-stored "
+                        f"address rows ({len(rows)} row(s))"
+                    )
+                elif order.type == OrderType.PARALLEL_CARD:
                     addresses = _resolve_parallel_card_addresses(session, order)
                 else:
                     fetched = oms_service.fetch_order_addresses(
@@ -807,8 +861,10 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
             # dataready notification above already covers this stage).
             # Parallel-card orders never enter cooling-off: they piggyback on
             # the base card's shipment, so holding them back only delays a
-            # shipment the base card may already be part of.
-            if order.type == OrderType.PARALLEL_CARD:
+            # shipment the base card may already be part of. Rework orders
+            # skip it too: they are created by internal operators, so there
+            # is no external party to hold the push for.
+            if order.type in (OrderType.PARALLEL_CARD, OrderType.REWORK):
                 cooling_off_seconds = 0
             else:
                 cooling_off_seconds = client_service.get_cooling_off_seconds(order.store_id)

@@ -203,12 +203,12 @@ class PlatformOrderSummary(BaseModel):
     storeId: Optional[str] = Field(None, description="Store identifier")
     storeOrderId: Optional[str] = Field(None, description="Store order ID")
     partnerOrderId: Optional[str] = Field(None, description="QPMN partner order number (data.logisticsInfo.orderNumber), captured by the platform order-query endpoint")
-    type: str = Field("base_card", description="Order type (base_card or parallel_card)")
+    type: str = Field("base_card", description="Order type (base_card, parallel_card or rework)")
     coolingOffSeconds: Optional[int] = Field(None, description="Cooling-off period (seconds) applied to this order; with the order_cooling_off log timestamp the frontend can render the countdown (NULL = no cooling-off)")
     creationPayload: Optional[Dict[str, Any]] = Field(None, description="QPMN create-order payload submitted by the last push attempt")
-    parentSourceOrderId: Optional[str] = Field(None, description="Base card order's sourceOrderId (parallel card orders only)")
-    parentOrderId: Optional[str] = Field(None, description="Base card order's internal order ID (parallel card orders only)")
-    parentStoreOrderId: Optional[str] = Field(None, description="Base card order's store order ID (parallel card orders only)")
+    parentSourceOrderId: Optional[str] = Field(None, description="Parent order's sourceOrderId (parallel card: the base card; rework: the order this one redoes)")
+    parentOrderId: Optional[str] = Field(None, description="Parent order's internal order ID (parallel card: the base card; rework: the order this one redoes)")
+    parentStoreOrderId: Optional[str] = Field(None, description="Parent order's store order ID (parallel card: the base card; rework: the order this one redoes)")
     createdAt: Optional[str] = Field(None, description="Created timestamp")
     updatedAt: Optional[str] = Field(None, description="Updated timestamp")
 
@@ -279,12 +279,12 @@ class PlatformFullOrder(BaseModel):
     storeId: Optional[str] = Field(None, description="Store identifier")
     storeOrderId: Optional[str] = Field(None, description="Store order ID")
     partnerOrderId: Optional[str] = Field(None, description="QPMN partner order number (data.logisticsInfo.orderNumber), captured by the platform order-query endpoint")
-    type: str = Field("base_card", description="Order type (base_card or parallel_card)")
+    type: str = Field("base_card", description="Order type (base_card, parallel_card or rework)")
     coolingOffSeconds: Optional[int] = Field(None, description="Cooling-off period (seconds) applied to this order; with the order_cooling_off log timestamp the frontend can render the countdown (NULL = no cooling-off)")
     creationPayload: Optional[Dict[str, Any]] = Field(None, description="QPMN create-order payload submitted by the last push attempt")
-    parentSourceOrderId: Optional[str] = Field(None, description="Base card order's sourceOrderId (parallel card orders only)")
-    parentOrderId: Optional[str] = Field(None, description="Base card order's internal order ID (parallel card orders only)")
-    parentStoreOrderId: Optional[str] = Field(None, description="Base card order's store order ID (parallel card orders only)")
+    parentSourceOrderId: Optional[str] = Field(None, description="Parent order's sourceOrderId (parallel card: the base card; rework: the order this one redoes)")
+    parentOrderId: Optional[str] = Field(None, description="Parent order's internal order ID (parallel card: the base card; rework: the order this one redoes)")
+    parentStoreOrderId: Optional[str] = Field(None, description="Parent order's store order ID (parallel card: the base card; rework: the order this one redoes)")
     createdAt: Optional[str] = Field(None, description="Created timestamp")
     updatedAt: Optional[str] = Field(None, description="Updated timestamp")
     deliveryAddress: Optional[MaskedAddress] = Field(None, description="Latest delivery address with PII masked")
@@ -308,6 +308,63 @@ class PlatformOrderRepublishResponse(BaseModel):
     message: str = Field(..., description="Republish result message")
     orderId: Optional[str] = Field(None, description="Internal order ID")
     status: Optional[str] = Field(None, description="Order status after the reset")
+
+
+class ReorderItemSelector(BaseModel):
+    """One line item selected for a partial reorder.
+
+    The parent order's item is identified by exactly one of
+    ``sourceItemId`` (the third-party line id, preferred when present) or
+    ``itemIndex`` (0-based index into the parent's ``orderData.items``).
+    """
+    sourceItemId: Optional[Union[str, int]] = Field(None, description="Parent item's sourceItemId (externalId)")
+    itemIndex: Optional[int] = Field(None, ge=0, description="0-based index into the parent order's orderData.items")
+    quantity: int = Field(..., ge=1, description="Quantity to reorder; must not exceed the parent item's quantity")
+
+    @model_validator(mode="after")
+    def _require_exactly_one_identifier(self):
+        has_source_item_id = self.sourceItemId is not None
+        has_item_index = self.itemIndex is not None
+        if has_source_item_id == has_item_index:
+            raise ValueError(
+                "Exactly one of sourceItemId or itemIndex must be provided per item"
+            )
+        return self
+
+
+class ReorderShipTo(Address):
+    """Override shipping address for a reorder (wire format like VFS shipTo).
+
+    Defaults to the parent order's stored delivery address; when provided,
+    these fields replace it. The four required fields mirror what the OMS
+    address API always returns.
+    """
+    address1: str = Field(..., description="Street address line 1")
+    town: str = Field(..., description="City/Town")
+    postcode: str = Field(..., description="Postal code")
+    isoCountry: str = Field(..., description="ISO country code (e.g., US)")
+
+
+class PlatformOrderReorderRequest(BaseModel):
+    """Request body for POST /api/platform/orders/{order_id}/reorder.
+
+    ``items`` omitted or empty = full reorder (every parent item at its
+    original quantity). Otherwise each selector picks one parent item and
+    a quantity (1 .. parent item quantity).
+    """
+    items: Optional[List[ReorderItemSelector]] = Field(None, description="Partial-reorder item selection; omit/empty for a full reorder")
+    shipTo: Optional[ReorderShipTo] = Field(None, description="Optional shipping address override; omit to reuse the parent order's address")
+
+
+class PlatformOrderReorderResponse(BaseModel):
+    """Schema for platform order reorder response."""
+    success: bool = Field(True, description="Request success status")
+    message: str = Field(..., description="Reorder result message")
+    orderId: Optional[str] = Field(None, description="Internal order ID of the newly created reorder")
+    sourceOrderId: Optional[str] = Field(None, description="New source order id (RE-{n}-{root source order id})")
+    parentSourceOrderId: Optional[str] = Field(None, description="Parent (reworked) order's sourceOrderId")
+    status: Optional[str] = Field(None, description="Order status after creation (received)")
+    type: Optional[str] = Field("rework", description="Order type (rework)")
 
 
 class PlatformOrderDeleteResponse(BaseModel):
