@@ -39,6 +39,8 @@ from app.schemas.order import (
     MaskedAddress,
     SiteFlowErrorResponse,
     PlatformOrderRepublishResponse,
+    PlatformOrderReorderRequest,
+    PlatformOrderReorderResponse,
     PlatformOrderDeleteResponse,
     PlatformOrderQueryResponse,
 )
@@ -48,7 +50,19 @@ from app.models.user import User
 from app.models.address import Address as AddressModel, AddressType
 from app.models.shipment import OrderShipment
 from app.models.webhook_log import WebhookLog, WebhookDirection
-from app.services.order import order_service, OrderNotCancellableError, QPMNCancelError, UPDATABLE_STATUSES, DELETABLE_STATUSES, REPUBLISHABLE_STATUSES, parse_parallel_card_id, parallel_card_item_barcode
+from app.services.order import (
+    order_service,
+    OrderNotCancellableError,
+    QPMNCancelError,
+    ReorderValidationError,
+    ReorderConflictError,
+    UPDATABLE_STATUSES,
+    DELETABLE_STATUSES,
+    REPUBLISHABLE_STATUSES,
+    REORDERABLE_PARENT_STATUSES,
+    parse_parallel_card_id,
+    parallel_card_item_barcode,
+)
 from app.services.client import client_service
 from app.services.order_notifications import enqueue_status_change_email, record_status_change
 from app.services.sku_matching import find_sku_by_ref
@@ -223,9 +237,23 @@ def _with_parallel_card_barcodes(order_data: Optional[dict], barcode: Optional[s
 
 def _parallel_parent_refs(session: Session, order: Order) -> tuple:
     """Return ``(parent_order_id, parent_source_order_id, parent_store_order_id)``
-    for a parallel-card order, or all-``None`` for base-card orders / missing
-    parents.
+
+    For a parallel-card order the refs point at its base card (resolved from
+    the id); for a rework order they come from the ``order_data.rework``
+    metadata written at creation (the order this one redoes). Base-card
+    orders / missing parents yield all ``None``.
     """
+    if order.type == OrderType.REWORK:
+        # The "rework" metadata key was renamed from "reorder" before
+        # release — read the new key first, fall back to the old one for
+        # rows created before the rename.
+        data = order.order_data or {}
+        meta = data.get("rework") or data.get("reorder") or {}
+        return (
+            meta.get("parent_order_id"),
+            meta.get("parent_source_order_id"),
+            meta.get("parent_store_order_id"),
+        )
     if order.type != OrderType.PARALLEL_CARD:
         return (None, None, None)
     parent = order_service.find_parallel_card_parent(
@@ -1866,6 +1894,136 @@ def platform_republish_order(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to republish order: {str(e)}",
+        )
+
+
+@jwt_router.post("/orders/{order_id}/reorder", response_model=PlatformOrderReorderResponse)
+def platform_reorder_order(
+    order_id: str,
+    request: PlatformOrderReorderRequest,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_editor_or_above),
+):
+    """
+    Reorder Order (JWT) — create a rework of an order.
+
+    Requires JWT Bearer token with editor or admin role. EDITOR users can
+    only reorder orders belonging to their own store; ADMIN is unrestricted.
+
+    A rework is a NEW production order (type ``rework``) derived from the
+    parent order identified by *order_id*:
+
+    - **sourceOrderId**: ``RE-{sequence}-{root sourceOrderId}`` where the
+      root is the parent base order's id and the sequence counts that
+      order's existing reworks (any status, never reused), e.g. the first
+      rework of ``X`` → ``RE-1-X``, a second rework of ``X`` →
+      ``RE-2-X``.
+    - **Items**: ``items`` omitted or empty = full rework (every parent
+      item at its original quantity). Otherwise each selector identifies
+      one parent item by ``sourceItemId`` (preferred) or 0-based
+      ``itemIndex`` — exactly one — with a ``quantity`` between 1 and the
+      parent item's quantity.
+    - **Shipping address**: defaults to the parent order's stored address;
+      an optional ``shipTo`` object replaces the delivery address
+      (address1/town/postcode/isoCountry required).
+    - **Design files**: reused from the parent's QPMN file-library uploads
+      (the original OSS component URLs have expired) — the parent's own
+      data is never modified.
+    - **Notifications**: the rework enters the normal publish → validate
+      → push pipeline, but NONE of its status changes are ever notified
+      to VFS or OMS (internal email notifications still fire).
+
+    Allowed parent statuses: produced, shipped, returning,
+    returncompleted. Only base_card orders can be reworked — parallel-card
+    and rework orders cannot (a redo of a redo is not supported).
+    """
+    # Outside the try block so the 403 for out-of-scope stores is not
+    # swallowed into a 500 by the generic exception handler below.
+    scoped_store_id = resolve_scoped_store_id(current_user)
+    try:
+        parent = order_service.get_order_by_id(session, order_id, store_id=scoped_store_id)
+        if not parent:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order with ID '{order_id}' not found",
+            )
+
+        if parent.type == OrderType.PARALLEL_CARD:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Order with ID '{order_id}' is a parallel-card order and cannot "
+                    "be reworked; parallel cards are re-submitted via their own "
+                    "version-chain flow"
+                ),
+            )
+
+        if parent.type == OrderType.REWORK:
+            rework_meta = (
+                (parent.order_data or {}).get("rework")
+                or (parent.order_data or {}).get("reorder")
+                or {}
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Order with ID '{order_id}' is itself a rework and cannot be "
+                    "reworked; place a new rework on the original base order "
+                    f"('{rework_meta.get('root') or 'unknown'}')"
+                ),
+            )
+
+        if parent.status not in REORDERABLE_PARENT_STATUSES:
+            allowed = ", ".join(sorted(s.value for s in REORDERABLE_PARENT_STATUSES))
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Order with ID '{order_id}' has status '{parent.status.value}' and "
+                    f"cannot be reworked; only {allowed} orders can be reworked"
+                ),
+            )
+
+        order = order_service.create_reorder_order(
+            session,
+            parent=parent,
+            selectors=[selector.model_dump() for selector in request.items] if request.items else None,
+            ship_to=request.shipTo.model_dump() if request.shipTo else None,
+            created_by=current_user.username,
+        )
+
+        return PlatformOrderReorderResponse(
+            success=True,
+            message=(
+                f"Rework '{order.source_order_id}' of order '{parent.source_order_id}' "
+                "created and queued for publishing"
+            ),
+            orderId=order.order_id,
+            sourceOrderId=order.source_order_id,
+            parentSourceOrderId=parent.source_order_id,
+            status=order.status.value,
+            type=order.type.value,
+        )
+
+    except ReorderValidationError as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Reorder validation failed: {str(e)}",
+        )
+    except ReorderConflictError as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        logger.error(f"[API] Reorder order failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create rework order: {str(e)}",
         )
 
 
