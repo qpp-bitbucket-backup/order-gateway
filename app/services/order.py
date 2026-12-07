@@ -1305,6 +1305,22 @@ class OrderService:
                 f"Cannot cancel order with status '{order.status.value}'."
             )
 
+        # TI-88: once QPMN has reviewed the order (SHIPMENT_CANCELLABLE_STATUSES),
+        # the VFS cancel API is no longer the right entry point — cancellation
+        # past that point requires the QPMN shipment-cancel API (§3.4), only
+        # reachable via the OMS cancel API per Ivan's "Order Cancel Process".
+        if initiated_by == "vfs" and order.status in SHIPMENT_CANCELLABLE_STATUSES:
+            self.append_log(
+                order, "cancel_rejected",
+                f"Cannot cancel order with status '{order.status.value}' via VFS API; use OMS cancel API.",
+            )
+            session.add(order)
+            session.commit()
+            session.refresh(order)
+            raise OrderNotCancellableError(
+                f"Cannot cancel order with status '{order.status.value}' via VFS API; use OMS cancel API."
+            )
+
         # --- 1. Call the appropriate QPMN cancel API ---
         if order.status in SHIPMENT_CANCELLABLE_STATUSES:
             qpmn_result = self.cancel_qpmn_shipment(order)

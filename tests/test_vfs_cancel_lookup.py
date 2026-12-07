@@ -132,6 +132,26 @@ def test_main_part_already_cancelled_consistent_keeps_409(client_session):
     assert resp.json()["error"]["name"] == "Conflict"
 
 
+def test_printready_order_cancel_rejected_409(client_session):
+    # TI-88: once QPMN has reviewed the order (printready/printed/produced),
+    # the VFS cancel API must 409 — only the OMS cancel API may cancel from
+    # this point on (see TestVfsCancelBlockedAfterReview in
+    # test_order_service_helpers.py for the underlying cancel_order logic).
+    client, session = client_session
+    _add_order(session, source_order_id=MAIN_ID, status=OrderStatus.PRINTREADY,
+               data_source_order_id=FULL_ID)
+    with patch.object(
+        orders_api.order_service, "cancel_order",
+        side_effect=OrderNotCancellableError(
+            "Cannot cancel order with status 'printready' via VFS API; use OMS cancel API."
+        ),
+    ) as mock:
+        resp = _cancel(client)
+    assert resp.status_code == 409
+    assert resp.json()["error"]["name"] == "Conflict"
+    assert mock.call_args.kwargs.get("initiated_by") == "vfs"
+
+
 def test_live_other_shipment_shields_cancelled_predecessor(client_session):
     # Design-change aftermath: old shipment's order is cancelled, a new
     # shipment's live order shares the main part. Cancelling the OLD
