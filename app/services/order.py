@@ -62,28 +62,138 @@ def _capture_shipment_cancel_alert(alert_key: str, order_id: Optional[str] = Non
     )
 
 
-def _build_qpmn_return_payload(return_payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Translate OMS's return request body into QPMN's §3.5 return body.
+# OMS reports partial-return line SKUs in the QPMN metadata-sku vocabulary
+# (order_data.items[].description, falling back to items[].sku — the same
+# value the push wrote into the line-item metadata) with a trailing
+# "-QTY<n>" suffix carrying the quantity. Strip the suffix and match on
+# that vocabulary. Mirrored in app/services/email_templates.py.
+_RETURN_QTY_SUFFIX_RE = re.compile(r"-QTY\d+$", re.IGNORECASE)
 
-    ``items`` is intentionally omitted — QPMN treats a missing ``items``
-    as a full-order return, which matches OMS's ``isFullReturn=true``
-    (default) case exactly.
+
+def _return_sku_match_key(oms_sku: Any) -> str:
+    """Normalized match key for an OMS return line SKU (suffix stripped)."""
+    return _RETURN_QTY_SUFFIX_RE.sub("", str(oms_sku or "")).strip()
+
+
+def _return_line_match_key(line: Dict[str, Any]) -> str:
+    """Match key of an order line: the metadata sku pushed to QPMN."""
+    return str(line.get("description") or line.get("sku") or "").strip()
+
+
+def _qpmn_return_items(
+    order: Order,
+    requested: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """QPMN §3.5 ``items`` entries (``{id, qty}``) for a partial return.
+
+    Maps OMS's SKU-keyed quantities onto the order's QPMN-assigned line ids:
+    ``order.store_order_item_ids`` is captured positionally from the
+    create-order response, whose line order follows ``order_data["items"]``
+    filtered to lines carrying a sku — the same filter
+    ``_prepare_order_and_skus`` applies when building the push.
+
+    OMS line SKUs are matched in the QPMN metadata-sku vocabulary: strip the
+    trailing ``-QTY<n>`` suffix, then match against the line's
+    ``description`` (falling back to its ``sku`` — the exact value the push
+    wrote into the line-item metadata, which is what OMS echoes back). A
+    requested quantity spanning several lines of the same product is filled
+    greedily in push order (each line capped at its own ordered quantity).
 
     Raises:
-        ValueError: for ``isFullReturn=false`` (partial return) — translating
-            that case needs each returned item's QPMN order-item id, and we
-            don't yet have a SKU-to-QPMN-item-id mapping to build
-            ``items[].id`` from OMS's SKU-keyed items (see TI-72).
+        ValueError: unknown SKU, quantity outside 1..ordered, or the
+            order's QPMN item ids missing / not lining up with the pushed
+            lines (mapping unavailable).
     """
-    if not return_payload.get("isFullReturn", True):
+    qpmn_ids = order.store_order_item_ids or []
+    pushed_lines = [
+        item for item in (order.order_data or {}).get("items") or []
+        if item.get("sku")
+    ]
+    if not qpmn_ids or len(qpmn_ids) != len(pushed_lines):
         raise ValueError(
-            "Partial return (isFullReturn=false) is not yet supported — "
-            "no SKU-to-QPMN-item-id mapping exists to build items[].id (TI-72)."
+            "Partial return cannot be mapped: the order's QPMN item ids "
+            f"({len(qpmn_ids)}) do not line up with its pushed line items "
+            f"({len(pushed_lines)})"
+        )
+    # metadata-sku -> [[qpmn_item_id, remaining_capacity], ...] in push order
+    capacities: Dict[str, List[List[Any]]] = {}
+    for qpmn_id, line in zip(qpmn_ids, pushed_lines):
+        capacities.setdefault(_return_line_match_key(line), []).append(
+            [qpmn_id, int(line.get("quantity") or 1)]
         )
 
+    entries: List[Dict[str, Any]] = []
+    for req in requested:
+        raw_sku = str(req.get("sku") or "")
+        match_key = _return_sku_match_key(raw_sku)
+        try:
+            
+            # 由於QPMN 可配置產品使用了Deck of Size 代替了Quantity，所以只能整個訂單項取消，不能取消部分量，所以只能取消整個訂單項
+            # qty = int(req.get("quantity") or 0)
+            qty = 1
+        except (TypeError, ValueError):
+            qty = 0
+        lines = capacities.get(match_key) if match_key else None
+        if not lines:
+            raise ValueError(
+                f"Partial return SKU '{raw_sku}' (normalized '{match_key}') "
+                f"does not match any item of order '{order.source_order_id}'"
+            )
+        available = sum(cap for _qid, cap in lines)
+        if qty < 1 or qty > available:
+            raise ValueError(
+                f"Partial return quantity {qty} for SKU '{raw_sku}' must be "
+                f"between 1 and the ordered quantity ({available})"
+            )
+        remaining = qty
+        for entry in lines:
+            if remaining <= 0:
+                break
+            take = min(remaining, entry[1])
+            if take > 0:
+                # §3.5 field name is "qty" (NOT "quantity") — the QPMN DTO
+                # marks qty @NotNull, so a wrong key surfaces as
+                # FIELD_REQUIRED "must not be null".
+                entries.append({"id": entry[0], "qty": take})
+                entry[1] -= take
+                remaining -= take
+    if not entries:
+        raise ValueError("Partial return carries no items to return")
+    return entries
+
+
+def _build_qpmn_return_payload(
+    return_payload: Dict[str, Any],
+    order: Optional[Order] = None,
+) -> Dict[str, Any]:
+    """Translate OMS's return request body into QPMN's §3.5 return body.
+
+    Full-order returns (OMS's ``isFullReturn=true``, the default) omit
+    ``items`` — QPMN treats a missing ``items`` as the whole order, exactly
+    matching OMS's semantics.
+
+    Partial returns (``isFullReturn=false``) resolve each requested SKU
+    onto the order's QPMN line ids via ``_qpmn_return_items`` — the
+    SKU-to-QPMN-item-id mapping TI-72 originally lacked, now built from
+    ``order.store_order_item_ids`` (captured at push time).
+
+    Raises:
+        ValueError: unmappable partial returns (unknown SKU, quantity
+            above the ordered amount, or missing/misaligned QPMN item ids).
+    """
     qpmn_payload: Dict[str, Any] = {}
     if return_payload.get("reason"):
         qpmn_payload["reason"] = return_payload["reason"]
+
+    if not return_payload.get("isFullReturn", True):
+        if order is None:
+            raise ValueError(
+                "Partial return (isFullReturn=false) cannot be mapped "
+                "without the order"
+            )
+        qpmn_payload["items"] = _qpmn_return_items(
+            order, return_payload.get("items") or [],
+        )
 
     tracking_number = return_payload.get("trackingNumber")
     if tracking_number:
@@ -91,6 +201,8 @@ def _build_qpmn_return_payload(return_payload: Dict[str, Any]) -> Dict[str, Any]
             "trackingNumber": tracking_number,
             "carrierName": return_payload.get("carrierName"),
         }]
+    print("--------------------------------------------")
+    print(qpmn_payload)
     return qpmn_payload
 
 
@@ -1504,7 +1616,7 @@ class OrderService:
             - ``error``: Error message (on failure).
         """
         try:
-            qpmn_payload = _build_qpmn_return_payload(return_payload or {})
+            qpmn_payload = _build_qpmn_return_payload(return_payload or {}, order=order)
         except ValueError as exc:
             logger.warning("[OrderService] Cannot build QPMN return payload for order %s: %s", order.order_id, exc)
             return {"success": False, "status_code": None, "error": str(exc)}

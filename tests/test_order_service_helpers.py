@@ -391,8 +391,148 @@ class TestBuildQpmnReturnPayload:
         # isFullReturn defaults to True on the OMS side too.
         assert _build_qpmn_return_payload({"reason": "damaged"}) == {"reason": "damaged"}
 
-    def test_partial_return_rejected(self):
-        with pytest.raises(ValueError, match="Partial return"):
+    def test_partial_return_maps_skus_to_qpmn_item_ids(self):
+        # Mapping contract: store_order_item_ids is positional over the
+        # pushed lines (order_data items that carry a sku, in order).
+        order = Order(
+            order_id="ord-1",
+            source_account="acct",
+            source_order_id="RET-1",
+            order_data={"items": [
+                {"sku": "PC-123", "quantity": 5},
+                {"sku": "PC-456", "quantity": 2},
+            ]},
+            store_order_item_ids=["qpmn-item-1", "qpmn-item-2"],
+        )
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "PC-123", "quantity": 2}],
+            },
+            order=order,
+        )
+        assert payload["items"] == [{"id": "qpmn-item-1", "qty": 2}]
+        assert payload["reason"] == "damaged"
+
+    def test_partial_return_strips_qty_suffix_and_matches_description(self):
+        # OMS reports SKUs in the QPMN metadata-sku vocabulary (the line's
+        # description, falling back to its sku) with a trailing -QTY<n>
+        # suffix: "Hero Card-QTY2" -> line described "Hero Card".
+        order = Order(
+            order_id="ord-1b",
+            source_account="acct",
+            source_order_id="RET-1B",
+            order_data={"items": [
+                {"sku": "S-INTERNAL-1", "quantity": 5, "description": "Hero Card"},
+                {"sku": "S-INTERNAL-2", "quantity": 3, "description": "Villain Card"},
+            ]},
+            store_order_item_ids=["qpmn-item-1", "qpmn-item-2"],
+        )
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "Hero Card-QTY2", "quantity": 2}],
+            },
+            order=order,
+        )
+        assert payload["items"] == [{"id": "qpmn-item-1", "qty": 2}]
+
+    def test_partial_return_falls_back_to_sku_when_no_description(self):
+        order = Order(
+            order_id="ord-1c",
+            source_account="acct",
+            source_order_id="RET-1C",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        # No -QTY suffix, item has no description -> raw sku matches.
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "PC-123", "quantity": 1}],
+            },
+            order=order,
+        )
+        assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
+
+    def test_partial_return_spans_same_sku_lines_greedily(self):
+        order = Order(
+            order_id="ord-2",
+            source_account="acct",
+            source_order_id="RET-2",
+            order_data={"items": [
+                {"sku": "PC-123", "quantity": 2},
+                {"sku": "PC-123", "quantity": 5},
+            ]},
+            store_order_item_ids=["qpmn-item-1", "qpmn-item-2"],
+        )
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "PC-123", "quantity": 3}],
+            },
+            order=order,
+        )
+        assert payload["items"] == [
+            {"id": "qpmn-item-1", "qty": 2},
+            {"id": "qpmn-item-2", "qty": 1},
+        ]
+
+    def test_partial_return_unknown_sku_rejected(self):
+        order = Order(
+            order_id="ord-3",
+            source_account="acct",
+            source_order_id="RET-3",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        with pytest.raises(ValueError, match="does not match any item"):
+            _build_qpmn_return_payload(
+                {
+                    "reason": "damaged", "isFullReturn": False,
+                    "items": [{"sku": "NOPE", "quantity": 1}],
+                },
+                order=order,
+            )
+
+    def test_partial_return_quantity_above_ordered_rejected(self):
+        order = Order(
+            order_id="ord-4",
+            source_account="acct",
+            source_order_id="RET-4",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        with pytest.raises(ValueError, match="between 1 and the ordered quantity"):
+            _build_qpmn_return_payload(
+                {
+                    "reason": "damaged", "isFullReturn": False,
+                    "items": [{"sku": "PC-123", "quantity": 6}],
+                },
+                order=order,
+            )
+
+    def test_partial_return_without_item_ids_rejected(self):
+        # Orders pushed before the item-id capture (or misaligned captures)
+        # cannot be mapped — the error says so instead of guessing.
+        order = Order(
+            order_id="ord-5",
+            source_account="acct",
+            source_order_id="RET-5",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=None,
+        )
+        with pytest.raises(ValueError, match="do not line up"):
+            _build_qpmn_return_payload(
+                {
+                    "reason": "damaged", "isFullReturn": False,
+                    "items": [{"sku": "PC-123", "quantity": 1}],
+                },
+                order=order,
+            )
+
+    def test_partial_return_without_order_rejected(self):
+        with pytest.raises(ValueError, match="without the order"):
             _build_qpmn_return_payload({
                 "reason": "damaged", "isFullReturn": False,
                 "items": [{"sku": "PC-123", "quantity": 1}],

@@ -17,7 +17,8 @@ Two rendering strategies are supported for each email type:
 """
 from datetime import date
 from html import escape
-from typing import Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # ── Global header / footer, shared by all locally rendered emails ───────────────────────────────
@@ -203,6 +204,7 @@ def render_order_status_email(
     subject_prefix: str = "",
     view_url: str = "",
     cooling_off_seconds: Optional[int] = None,
+    shipments: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, str]:
     """
     Render the order status change notification email.
@@ -218,6 +220,12 @@ def render_order_status_email(
     ADMIN_BASE_URL, pointing at /admin/orders/show/{order_id}) renders a
     "View Details" button when non-empty, styled exactly like the password
     reset button.
+
+    *shipments* (list of {carrier, tracking_number, tracking_url,
+    ship_date, items}) renders a "Shipments" section after the status
+    details — used for rework-order shipped notifications so the
+    after-sales recipients get the logistics details; omitted entirely
+    when None/empty.
     """
     level_token = escape((level or "info").upper())
     # Newly created orders enter their first status with no previous one
@@ -239,12 +247,52 @@ def render_order_status_email(
         ),
         ("Level", level_token),
         ("Message", message),
-        ("Occurred At (UTC)", occurred_at),
+        ("Occurred At (UTC+8)", occurred_at),
     ]
+
+    # ---- shipments section (rework-order shipped notifications) ----
+    shipments_text = ""
+    shipments_html = ""
+    if shipments:
+        multi = len(shipments) > 1
+        text_block = ["", "SHIPMENTS"]
+        html_rows = ""
+        links_html = ""
+        for n, s in enumerate(shipments, 1):
+            tag = f"Shipment {n} " if multi else ""
+            carrier = str(s.get("carrier") or "")
+            tracking_number = str(s.get("tracking_number") or "")
+            tracking = (
+                " / ".join(p for p in (carrier, tracking_number) if p)
+                or "Not provided"
+            )
+            ship_date = str(s.get("ship_date") or "") or "Not provided"
+            items_line = _shipment_items_line(s.get("items"))
+            tracking_url = str(s.get("tracking_url") or "")
+            text_block += [
+                f"  {tag}Tracking: {tracking}",
+                f"  {tag}Ship Date: {ship_date}",
+                f"  {tag}Items: {items_line}",
+            ]
+            html_rows += (
+                _detail_row(f"{tag}Tracking", tracking)
+                + _detail_row(f"{tag}Ship Date", ship_date)
+                + _detail_row(f"{tag}Items", items_line)
+            )
+            if tracking_url:
+                text_block.append(f"  {tag}Tracking URL: {tracking_url}")
+                link_label = f"Track shipment {n}" if multi else "Track the shipment"
+                links_html += (
+                    f'<p><a href="{escape(tracking_url)}" '
+                    f'style="color:#4f46e5;">{escape(link_label)}</a></p>'
+                )
+        shipments_text = "\n" + "\n".join(text_block)
+        shipments_html = _section_heading("Shipments") + _detail_table(html_rows) + links_html
 
     text_content = (
         f"Order status change notification [{level_token}]\n\n"
         + "\n".join(f"{label}: {value}" for label, value in fields if value)
+        + shipments_text
         + (f"\nView Details: {view_url}" if view_url else "")
         + "\n"
     )
@@ -274,9 +322,291 @@ def render_order_status_email(
         f'<p>Order Details:</p>'
         f'<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         f'style="border-collapse:collapse;font-size:13px;">{rows}</table>'
+        f'{shipments_html}'
         f'{button_html}'
     )
     # Header tint follows the notification level (LEVEL_HEADER_BG); other
     # emails keep the brand navy default.
     header_bg = LEVEL_HEADER_BG.get((level or "info").lower(), HEADER_BG_DEFAULT)
     return subject, text_content, _render_email_shell(body_html, header_bg=header_bg)
+
+
+# ── Return request notification email (return_rework type, detailed) ─────────
+
+
+def _shipment_items_line(items: Optional[list]) -> str:
+    """Compact "itemId x2, ..." summary of a shipment's items; QPMN's
+    package_shipped items are {itemId, quantity} dicts — anything else
+    falls back to its string form."""
+    parts = []
+    for it in items or []:
+        if isinstance(it, dict):
+            item_id = str(it.get("itemId") or it.get("id") or "?")
+            parts.append(f"{item_id} x{it.get('quantity', '?')}")
+        else:
+            parts.append(str(it))
+    return ", ".join(parts) or "Not provided"
+
+
+def _detail_row(label: str, value: str) -> str:
+    """One label/value row of the return request email's detail tables."""
+    return (
+        f'<tr>'
+        f'<td style="padding:8px 12px;border:1px solid #eeeeee;'
+        f'background-color:#f8f8fa;color:#555555;width:160px;">{escape(label)}</td>'
+        f'<td style="padding:8px 12px;border:1px solid #eeeeee;color:#333333;">'
+        f'{escape(str(value))}</td>'
+        f'</tr>'
+    )
+
+
+def _detail_table(rows: str) -> str:
+    return (
+        '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
+        f'style="border-collapse:collapse;font-size:13px;">{rows}</table>'
+    )
+
+
+def _section_heading(title: str) -> str:
+    return (
+        f'<p style="margin:20px 0 8px 0;font-size:14px;font-weight:bold;'
+        f'color:#1a1a2e;">{escape(title)}</p>'
+    )
+
+
+def render_return_request_email(
+    source_order_id: str,
+    store_order_id: str,
+    store_name: str,
+    order_items: list,
+    return_request: Optional[dict],
+    delivery_address: Optional[dict],
+    order_status: str = "",
+    occurred_at: str = "",
+    view_url: str = "",
+    subject_prefix: str = "",
+    completed: bool = False,
+) -> Tuple[str, str, str]:
+    """
+    Render the detailed return request notification email.
+
+    With ``completed=True`` the same layout renders the return-completion
+    notice instead: subject "Return Completed", a completion intro line and
+    no logistics-handoff notice (the return package has already arrived).
+
+    Unlike render_order_status_email (a generic status-change notice), this
+    one carries everything customer service needs to act on a return
+    request: the return details (type / reason / return tracking) and the
+    original delivery address.
+
+    The items section reflects the return scope: a FULL return lists the
+    whole order (``order_data["items"]`` — sku / description / original
+    quantity); a PARTIAL return lists exactly the items OMS asked to return
+    (``return_request["items"]`` — sku + return quantity, enriched with the
+    matched order item's description and ordered quantity when the sku
+    resolves).
+
+    *return_request* is the OMS return payload stored on the
+    ``order_return_requested`` log entry (``return_request`` extra: reason /
+    isFullReturn / items / trackingNumber / carrierName / trackingUrl) —
+    None/missing keys fall back to "Not provided"; *delivery_address* is
+    the stored delivery address as a flat dict
+    (name/address1/address2/city/state/country/postcode/phone/email) or
+    None. Every value is HTML-escaped; ``subject_prefix`` lets the caller
+    tag the subject (e.g. "[RETURN] ").
+    """
+    request = return_request or {}
+    is_full = request.get("isFullReturn", True)
+    return_type = "Full return" if is_full else "Partial return"
+    reason = request.get("reason") or "Not provided"
+    tracking_number = request.get("trackingNumber") or ""
+    carrier = request.get("carrierName") or ""
+    tracking_url = request.get("trackingUrl") or ""
+    tracking_line = " / ".join(p for p in (tracking_number, carrier) if p) or "Not provided"
+
+    # Items shown follow the return scope (see docstring). Partial returns
+    # resolve each returned sku against the order items: OMS reports line
+    # SKUs in the QPMN metadata-sku vocabulary (description, falling back
+    # to the item sku) with a trailing "-QTY<n>" suffix — strip the suffix
+    # and match on that vocabulary. Mirrors _qpmn_return_items in
+    # app/services/order.py.
+    _qty_suffix = re.compile(r"-QTY\d+$", re.IGNORECASE)
+
+    def _line_key(item: dict) -> str:
+        return str(item.get("description") or item.get("sku") or "").strip()
+
+    order_by_key: dict = {}
+    for item in order_items or []:
+        if item.get("sku") is not None:
+            order_by_key.setdefault(_line_key(item), item)
+    if is_full:
+        items_heading_text = "ORDER ITEMS (FULL RETURN)"
+        items_heading_html = "Order Items (Full Return)"
+        display_items = [
+            {
+                "sku": item.get("sku", "?"),
+                "description": item.get("description") or "-",
+                "value_text": f"qty {item.get('quantity', '?')}",
+                "value_html": f"{item.get('description') or '-'} (qty {item.get('quantity', '?')})",
+            }
+            for item in order_items or []
+        ]
+    else:
+        items_heading_text = "RETURNED ITEMS (PARTIAL RETURN)"
+        items_heading_html = "Returned Items (Partial Return)"
+        display_items = []
+        for ritem in request.get("items") or []:
+            raw_sku = str(ritem.get("sku") or "?")
+            match_key = _qty_suffix.sub("", raw_sku).strip()
+            qty = ritem.get("quantity", "?")
+            matched = order_by_key.get(match_key) or {}
+            ordered = matched.get("quantity")
+            suffix = f" of {ordered} ordered" if ordered is not None else ""
+            display_items.append({
+                # Show the normalized product identity (matched metadata
+                # sku), not the raw OMS "-QTY<n>" form.
+                "sku": match_key or raw_sku,
+                "description": matched.get("description") or "-",
+                "value_text": f"returning {qty}{suffix}",
+                "value_html": f"{matched.get('description') or '-'} (returning {qty}{suffix})",
+            })
+
+    if completed:
+        subject = (
+            f"{subject_prefix}Return Completed - Order "
+            f"{source_order_id or store_order_id}"
+        )
+        intro_text_line = f"Return completed for order {source_order_id}"
+        notice_text_line = None
+    else:
+        subject = (
+            f"{subject_prefix}Return Request - Order "
+            f"{source_order_id or store_order_id}"
+        )
+        intro_text_line = f"Return request received for order {source_order_id}"
+        notice_text_line = (
+            "Please notify the Dongguan logistics team to watch for the "
+            "return package and complete the return process."
+        )
+
+    # ---- text version ----
+    text_lines = [
+        intro_text_line,
+        f"Store: {store_name}",
+    ]
+    if notice_text_line:
+        text_lines.append(notice_text_line)
+    text_lines += [
+        "",
+        "RETURN REQUEST",
+        f"  Type: {return_type}",
+        f"  Reason: {reason}",
+        f"  Return tracking: {tracking_line}",
+        "",
+        items_heading_text,
+    ]
+    if display_items:
+        for item in display_items:
+            text_lines.append(
+                f"  - {item['sku']} | {item['description']} | {item['value_text']}"
+            )
+    else:
+        text_lines.append("  Not provided")
+    if order_status:
+        text_lines += ["", f"Order status: {order_status}"]
+    addr = delivery_address or {}
+    if addr:
+        addr_lines = [addr.get("name", ""), addr.get("address1", "")]
+        if addr.get("address2"):
+            addr_lines.append(addr["address2"])
+        addr_lines.append(
+            ", ".join(
+                p for p in (addr.get("city"), addr.get("state"), addr.get("country"), addr.get("postcode")) if p
+            )
+        )
+        contact = ", ".join(p for p in (addr.get("phone"), addr.get("email")) if p)
+        if contact:
+            addr_lines.append(contact)
+        text_lines += ["", "ORIGINAL DELIVERY ADDRESS"] + [f"  {line}" for line in addr_lines if line]
+    if occurred_at:
+        text_lines += ["", f"Occurred At (UTC+8): {occurred_at}"]
+    if view_url:
+        text_lines += [f"View Details: {view_url}"]
+    text_content = "\n".join(text_lines) + "\n"
+
+    # ---- html version ----
+    if completed:
+        intro_html = (
+            f'<p>A return has been completed for order '
+            f'<strong>{escape(source_order_id)}</strong>.</p>'
+        )
+    else:
+        intro_html = (
+            f'<p>A return request has been received for order '
+            f'<strong>{escape(source_order_id)}</strong>.</p>'
+            f'<p style="color:#b45309;"><strong>Please notify the Dongguan '
+            f'logistics team to watch for the return package and complete '
+            f'the return process.</strong></p>'
+        )
+    request_rows = (
+        _detail_row("Type", return_type)
+        + _detail_row("Reason", reason)
+        + _detail_row("Return tracking", tracking_line)
+    )
+    body_html = (
+        intro_html
+        + _section_heading("Return Request")
+        + _detail_table(request_rows)
+        + _section_heading(items_heading_html)
+        + _detail_table(
+            "".join(
+                _detail_row(item["sku"], item["value_html"])
+                for item in display_items
+            )
+            or _detail_row("Items", "Not provided")
+        )
+    )
+    if order_status:
+        body_html += _detail_table(_detail_row("Order status", order_status))
+    if addr:
+        # Value is pre-escaped with manual <br> line breaks — bypass
+        # _detail_row's escaping by building the row directly.
+        addr_value = escape(addr.get("name", ""))
+        for line in (addr.get("address1"), addr.get("address2")):
+            if line:
+                addr_value += f"<br>{escape(line)}"
+        locality = ", ".join(
+            escape(p) for p in (addr.get("city"), addr.get("state"), addr.get("country"), addr.get("postcode")) if p
+        )
+        if locality:
+            addr_value += f"<br>{locality}"
+        contact = ", ".join(escape(p) for p in (addr.get("phone"), addr.get("email")) if p)
+        if contact:
+            addr_value += f"<br>{contact}"
+        body_html += _section_heading("Original Delivery Address") + _detail_table(
+            '<tr>'
+            '<td style="padding:8px 12px;border:1px solid #eeeeee;'
+            'background-color:#f8f8fa;color:#555555;width:160px;">Address</td>'
+            '<td style="padding:8px 12px;border:1px solid #eeeeee;color:#333333;">'
+            f'{addr_value}</td>'
+            '</tr>'
+        )
+    if tracking_url:
+        body_html += (
+            f'<p><a href="{escape(tracking_url)}" '
+            f'style="color:#4f46e5;">Track the return shipment</a></p>'
+        )
+    if view_url:
+        body_html += (
+            f'<p><a href="{escape(view_url)}" '
+            f'style="display:inline-block;padding:10px 24px;'
+            f'background-color:#4f46e5;color:#ffffff;text-decoration:none;'
+            f'border-radius:4px;">View Order Details</a></p>'
+        )
+    if occurred_at:
+        body_html += (
+            f'<p style="color:#888888;font-size:12px;">Occurred at (UTC+8): '
+            f'{escape(occurred_at)}</p>'
+        )
+    # A return request needs attention — tint the header like WARNING.
+    return subject, text_content, _render_email_shell(body_html, header_bg=LEVEL_HEADER_BG["warning"])

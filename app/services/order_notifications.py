@@ -20,7 +20,9 @@ from app.models.notification import (
     EMAIL_MUTED_STATUSES,
     NotificationEmailLog,
     NotificationLevel,
+    RETURN_REWORK_CATEGORY,
     STATUS_NOTIFICATION_LEVEL,
+    return_rework_notification_category,
     status_notification_level,
 )
 from app.models.order import Order, OrderStatus
@@ -89,10 +91,18 @@ def enqueue_status_change_email(
     cooling-off period is a notifyable event (its duration rides on
     ``order.cooling_off_seconds`` and is rendered in the email body).
 
+    When the transition belongs to the ``return_rework`` notification type
+    (return request/completion, or any status change of a rework order —
+    see ``return_rework_notification_category``), a SECOND log row tagged
+    with the category is created and dispatched: its recipients come from
+    the client's ``notification_config.return_rework`` list, independent of
+    the level-based row above (which still fires as before).
+
     Call only AFTER the status change has been committed — the task re-reads
     the order and the client's ``notification_config`` from the DB, so no
     lookups happen here and unconfigured clients cost just one INSERT plus
-    one task that immediately marks itself ``skipped``. Returns the log id.
+    one task that immediately marks itself ``skipped``. Returns the level
+    log id.
     """
     if to_status in EMAIL_MUTED_STATUSES:
         logger.info(
@@ -120,23 +130,54 @@ def enqueue_status_change_email(
     session.commit()
     session.refresh(log)
     notify_order_status_email.delay(log_id=log.id)
+
+    category = return_rework_notification_category(order, to_status)
+    if category == RETURN_REWORK_CATEGORY:
+        category_log = NotificationEmailLog(
+            order_id=order.order_id,
+            source_order_id=order.source_order_id,
+            store_id=order.store_id,
+            from_status=from_status.value if from_status else None,
+            to_status=to_status.value,
+            level=level.value,
+            category=category,
+            message=(message or "")[:1000] or None,
+            process_status=WebhookProcessStatus.RECEIVED,
+        )
+        session.add(category_log)
+        session.commit()
+        session.refresh(category_log)
+        notify_order_status_email.delay(log_id=category_log.id)
+        logger.info(
+            "[notify] %s email dispatched for %s transition of order %s (log %s)",
+            category, to_status.value, order.order_id, category_log.id,
+        )
+
     return log.id
 
 
 def resolve_notification_recipients(
     notification_config: Optional[Dict[str, Any]],
-    level: NotificationLevel,
+    level,
 ) -> List[str]:
     """
-    Email addresses subscribed to ``level`` per a client's config dict
-    (``{"info"|"warning"|"error": {"enabled": bool, "emails": [...]}}``).
+    Email addresses subscribed to a routing key per a client's config dict
+    (``{"info"|"warning"|"error"|"return_rework": {"enabled": bool,
+    "emails": [...]}}``).
 
-    Empty list when the config is missing, the level is disabled, or it has
+    *level* is the routing key: a ``NotificationLevel`` member (level-based
+    rows) or a plain string such as ``"return_rework"`` (type-based rows).
+
+    Empty list when the config is missing, the key is disabled, or it has
     no addresses — the caller treats that as "nothing to send".
     """
+    if isinstance(level, NotificationLevel):
+        key = level.value
+    else:
+        key = str(level)
     if not notification_config:
         return []
-    setting = notification_config.get(level.value) or {}
+    setting = notification_config.get(key) or {}
     if not setting.get("enabled"):
         return []
     return list(setting.get("emails") or [])

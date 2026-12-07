@@ -19,7 +19,7 @@
 | 整單/部分 | `items` 省略或空 = 整單（原數量）；部分重做按 `sourceItemId`（優先）或 0 基 `itemIndex` 選項，`quantity ∈ [1, 原項數量]` |
 | 收貨地址 | 默認複製原單 DELIVERY/BILLING 地址行；可選 `shipTo` 覆蓋（`address1/town/postcode/isoCountry` 必填，僅替換 delivery） |
 | 設計文件 | **複用原單已上傳 QPMN 文件庫的 `order.files` 條目**，不重新下載（原 `components[].path` 是 24h 過期的 OSS 預簽名 URL） |
-| 通知 | **所有狀態變更均不通知 VFS / OMS**（任務層單點攔截，WebhookLog 標 `skipped` 留審計）；內部 email 通知照常 |
+| 通知 | **所有狀態變更均不通知 VFS / OMS**（任務層單點攔截，WebhookLog 標 `skipped` 留審計）；內部 email 通知照常，且額外派發 **`return_rework` 通知類型**郵件（見 §3.1） |
 | 原單影響 | 無——原單數據、狀態、QPMN 訂單完全不變；重做是獨立新單 |
 | 冪等性 | **無**——連續兩次調用會產生 `RE-1-...`、`RE-2-...` 兩張單（前端需防重複提交） |
 
@@ -92,6 +92,10 @@ QPMN webhook 狀態回推（printready → printed → produced → shipped）
 設計要點：
 - **不在派發端攔截**——調用方照常建 WebhookLog 審計行，與 cancel-flag 先例一致（可追溯、可人工補投）
 - **不依賴「無 postbackAddress」跳過 VFS**——那會走 failed+告警路徑而非乾淨 skip（重做單的 `order_data.postbackAddress` 顯式置 None 只是數據潔癖，非攔截手段）
+
+### 3.1 `return_rework` 郵件通知類型
+
+重做單的每個狀態變更除級別郵件外，還會派發一封 **`return_rework` 類型郵件**（與退貨申請/退貨完成共用一個訂閱頻道）：收件人來自該 client `notification_config.return_rework` 的獨立清單，主題帶 `[REWORK]` 標籤（如 `[REWORK] [ERROR] Order RE-1-X Failed`）。未配置該鍵的店不發（`notification_email_logs` 行標 `skipped`），級別郵件照常。詳見 [ORDER_STATUS_NOTIFICATION_SYSTEM.md](ORDER_STATUS_NOTIFICATION_SYSTEM.md) 的 return_rework 一節。
 
 ---
 
@@ -166,6 +170,7 @@ sequence = max(match int(match.group(1)) ...) + 1
 | alembic 遷移 | [2026_12_04_1000-d8e9f0a1b2c3_add_rework_to_ordertype.py](../alembic/versions/2026_12_04_1000-d8e9f0a1b2c3_add_rework_to_ordertype.py)：`ALTER TABLE orders MODIFY COLUMN type ENUM('base_card','parallel_card','rework') NOT NULL DEFAULT 'base_card'`（down_revision = b1c2d3e4f5a9） |
 | 遷移歷史說明 | revision 原為 `c3d4e5f6a7b8`，與 2026_07_10_1000 的 sku 遷移**撞號**導致 "Cycle is detected"，已重發為 `d8e9f0a1b2c3` |
 | 對齊腳本 | [app/tmp/fix_reorder_ordertype.py](../app/tmp/fix_reorder_ordertype.py)：冪等。ENUM 三態兼容（未遷移 / 已含 `reorder` 舊值——先拓寬→`UPDATE type='rework'`→收窄 / 已是 `rework`）；alembic_version 修正（`b1c2d3e4f5a9` 或被舊腳本 stamp 成 `c3d4e5f6a7b8` 且已含 `partner_order_id` 列時 → stamp `d8e9f0a1b2c3`） |
+| 後續遷移 | `2026_12_07_1000-f0a1b2c3d4e5_add_category_to_notification_email_logs.py`（down_revision = d8e9f0a1b2c3）：`notification_email_logs` 加可空 `category` 列，支撐 `return_rework` 通知類型（§3.1） |
 | 部署順序 | ①跑對齊腳本（或 `alembic upgrade head`）②**同時重啟 uvicorn 與 Celery worker**（publish/validate/notify 都在 worker 進程，`--reload` 不會重啟 worker；舊進程的枚舉不認識 `rework` 會直接報錯）③回歸 `python -m pytest tests/test_reorder.py -v` |
 
 ---

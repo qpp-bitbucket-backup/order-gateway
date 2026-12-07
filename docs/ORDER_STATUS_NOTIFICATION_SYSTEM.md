@@ -22,6 +22,29 @@
 
 **郵件靜音**:[`EMAIL_MUTED_STATUSES`](../app/models/notification.py)(`PENDING`、`PROCESSING`)——這兩個高頻中間狀態不派發郵件(`enqueue_status_change_email()` 在寫庫前直接返回 None),但 `order.logs` 仍照常記錄;`COOLING_OFF` 不在靜音集,進入冷靜期會通知(郵件附帶冷靜期時長)。
 
+## 退貨/重做通知類型(return_rework)
+
+2026-12-07 新增**通知類型(type)維度**:級別(info/warning/error)之外,多一個可選訂閱的路由鍵 `return_rework`——訂閱者**只收售後事件**,不混入普通訂單的級別郵件:
+
+| 觸發事件 | 說明 |
+|---|---|
+| 重做單(type=rework)的**任意狀態變更** | received/validated/failed/produced/shipped/cancelled 等(PENDING/PROCESSING 沿用靜音集) |
+| 任意訂單進入 `RETURNING` | 退貨申請被接受(OMS 退貨 API) |
+| 任意訂單進入 `RETURN_COMPLETED` | 退貨完成 |
+
+**派發機制(疊加,非取代)**:符合規則的狀態轉換在 `enqueue_status_change_email()` 中除原有級別行外,**額外**建立第二條帶 `category="return_rework"` 的 `NotificationEmailLog` 行並派發——級別郵件照發,類型郵件收件人獨立解析。
+
+**配置**(per client,`notification_config` 第四個鍵,缺省=停用):
+
+```json
+"return_rework": {"enabled": true, "emails": ["aftersales@team.com"]}
+```
+
+- 任務端 `notify_order_status_email` 按 `nlog.category or nlog.level` 解析路由鍵取收件人;未配置/停用 → 行標 `skipped`(審計同級別行)
+- **退貨申請(RETURNING)使用詳細模板** [`render_return_request_email`](../app/services/email_templates.py):面向客服的完整上下文——退貨類型(整單/部分)、退貨原因、退貨物流單號/承運商、**按退貨範圍顯示的訂單項**(整單退貨=原單全部訂單項及原數量;部分退貨=僅 OMS return request 的 items 明細,SKU+退貨數量,並附匹配到的描述與原訂購數量)、原始收貨地址、"View Order Details" 按鈕;主題 `[RETURN] Return Request - Order {id}`。退貨請求載荷取自 `order.logs` 中 `order_return_requested` 條目的 `return_request` extra(由 `return_order` 寫入)。退貨完成與重做單狀態變更仍用通用模板(主題 `[RETURN] [INFO] ...` / `[REWORK] [ERROR] ...`)
+- 核心代碼:規則 [`return_rework_notification_category()`](../app/models/notification.py)、雙派發 [`enqueue_status_change_email()`](../app/services/order_notifications.py)、路由 [`notify_order_status_email`](../app/tasks/notifications.py)、配置 schema [`NotificationConfig.return_rework`](../app/schemas/client.py)、測試 `tests/test_return_rework_notification.py`、本地觸發腳本 `scripts/trigger_return_notification.py`
+- 遷移:`notification_email_logs` 新增可空 `category` 列(revision `f0a1b2c3d4e5`),存量行為 NULL=級別路由,無數據遷移
+
 ## 核心流程
 
 ```text

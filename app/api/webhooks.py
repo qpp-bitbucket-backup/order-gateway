@@ -581,10 +581,12 @@ async def receive_order_status(
     )
     session.add(order)
     session.commit()
-    enqueue_status_change_email(session, order, from_status, new_status, level, webhook_msg)
 
     # Persist shipment tracking info for package_shipped events — a real,
     # queryable record instead of leaving it only inside webhook_logs.payload.
+    # Written BEFORE the email dispatch below: the rework shipped
+    # notification reads these rows, and the async Celery task must not
+    # race the INSERT.
     if is_shipped_event:
         ship_date_dt = None
         if event.shipDate is not None:
@@ -601,6 +603,8 @@ async def receive_order_status(
         )
         session.add(shipment_record)
         session.commit()
+
+    enqueue_status_change_email(session, order, from_status, new_status, level, webhook_msg)
 
     # Mark inbound log as processed
     response = WebhookResponse(success=True, message=f"Status updated to '{new_status.value}'")

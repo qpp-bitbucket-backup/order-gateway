@@ -3,7 +3,7 @@ from sqlalchemy import JSON, Text
 from typing import Optional, List, Dict, Any
 from enum import Enum
 from app.models.base import BaseModel
-from app.models.order import OrderStatus
+from app.models.order import Order, OrderStatus, OrderType
 from app.models.webhook_log import WebhookProcessStatus
 
 
@@ -57,6 +57,35 @@ EMAIL_MUTED_STATUSES = frozenset({
     OrderStatus.PROCESSING,
 })
 
+# Routing key of the "return_rework" notification type: an opt-in channel
+# whose subscribers receive ONLY after-sales events — return requests
+# (RETURNING), return completions (RETURN_COMPLETED) and every status
+# change of rework orders. Configured per client under
+# clients.notification_config.return_rework, independent of the
+# info/warning/error level routing; the level emails for the same
+# transition keep firing as before.
+RETURN_REWORK_CATEGORY = "return_rework"
+
+
+def return_rework_notification_category(
+    order: Order, to_status: OrderStatus
+) -> Optional[str]:
+    """Return RETURN_REWORK_CATEGORY when the transition belongs to the
+    return/rework notification type, else None.
+
+    * any status change of an order whose type is REWORK;
+    * any order entering RETURNING (return request accepted) or
+      RETURN_COMPLETED.
+
+    EMAIL_MUTED_STATUSES are enforced upstream in
+    enqueue_status_change_email() and apply to this type as well.
+    """
+    if order.type == OrderType.REWORK:
+        return RETURN_REWORK_CATEGORY
+    if to_status in (OrderStatus.RETURNING, OrderStatus.RETURN_COMPLETED):
+        return RETURN_REWORK_CATEGORY
+    return None
+
 
 class NotificationEmailLog(BaseModel, table=True):
     """One outbound status-change notification email attempt.
@@ -78,6 +107,7 @@ class NotificationEmailLog(BaseModel, table=True):
     from_status: Optional[str] = Field(None, max_length=32, description="Order status before the transition")
     to_status: str = Field(nullable=False, index=True, max_length=32, description="Order status after the transition")
     level: str = Field(nullable=False, index=True, max_length=16, description="NotificationLevel of the transition (info/warning/error)")
+    category: Optional[str] = Field(None, index=True, max_length=32, description="Notification type routing key this row belongs to (e.g. 'return_rework'); NULL = the standard level-based email")
     message: Optional[str] = Field(None, sa_column=Column(Text), description="Log message attached to the transition, reused for the email body")
     recipients: Optional[List[str]] = Field(None, sa_column=Column(JSON), description="Resolved recipient addresses (filled by the task)")
     process_status: WebhookProcessStatus = Field(default=WebhookProcessStatus.RECEIVED, nullable=False, index=True, description="Processing result")
