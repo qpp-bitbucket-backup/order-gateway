@@ -243,6 +243,11 @@ ALERTS: Dict[str, Dict[str, Dict[str, str]]] = {
             "failure_type": "qpmn_webhook_unknown_item_id",
             "message": "receive_order_status: item id '{item_id}' does not belong to order {order_id} (event='{event_type}')",
         },
+        "PARALLEL_CARD_AUTO_CANCEL_FAILED": {
+            "level": SENTRY_LEVEL_ERROR,
+            "failure_type": "qpmn_webhook_parallel_card_auto_cancel_failed",
+            "message": "receive_order_status: failed to auto-cancel parallel card {order_id} (base card {base_order_id} is cancelled): {error}",
+        },
     },
     "oms": {
         "ORDER_NOT_FOUND": {
