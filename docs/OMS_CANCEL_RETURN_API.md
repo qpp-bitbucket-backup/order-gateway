@@ -207,6 +207,8 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 ```
 
 > `isFullReturn=false` 且未提供 `items`（或 `items` 為空）→ 422 校驗錯誤。
+>
+> **部分退貨的 SKU→QPMN 訂單項映射**（原 TI-72 限制，現已支持）：OMS `items[].sku` 為 **QPMN metadata-sku 詞彙 + `-QTY<n>` 後綴**（如 `Hero Card-QTY2`）——網關先剝離 `-QTY<數字>` 後綴，再按推送行序對照 `order_data.items[].description`（無 description 時回退 `sku`，即推送時寫入 QPMN line-item metadata 的同一值）與 `order.store_order_item_ids`（建單響應按位捕獲）逐項翻譯為 QPMN §3.5 的 `items[].id` + 退貨數量；同一產品跨多行時按行序貪心填充。SKU 不存在、數量超過原訂購量、或該單缺少/錯位的 QPMN 項 id → 拒絕（錯誤信息透傳，走 QPMN 失敗路徑 404）。
 
 #### 處理邏輯
 
@@ -214,7 +216,7 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 
 1. **僅 `shipped` 狀態可發起退貨**，其他狀態 → 409 Conflict（響應附當前狀態）
 2. 已是 `returning` / `returncompleted` → **冪等返回 200**（`message: "Order return already requested"`）
-3. 調用 QPMN return API（`PUT {QPMN_OPEN_API_URL}/orders/{store_order_id}/return`，Basic store_token 認證；**endpoint 待 QPMN 確認**），OMS 請求體原樣轉發
+3. 調用 QPMN return API（`POST {QPMN_OPEN_API_URL}/orders/{store_order_id}/returns`，Basic store_token 認證，規格見 [【topps接口文档】§3.5](【topps接口文档】-20261023.md)），OMS 請求體翻譯為 QPMN §3.5 形狀：`items[].id` + **`items[].qty`**（注意字段名是 `qty` 而非 `quantity`）、`reason`、`returnShipments[].trackingNumber/carrierName`
 4. QPMN 成功 → 訂單轉 `returning`，記錄 `order_return_requested` 日誌（含完整退貨 payload）併發 warning 級通知郵件
 5. QPMN 失敗 → 訂單保持 `shipped`，記錄 `qpmn_return_failed` 日誌，向 OMS 返回 404 NotFound
 

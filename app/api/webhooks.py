@@ -13,11 +13,11 @@ from sqlmodel import Session, select
 from app.core.database import get_session
 from app.core.sentry_alerts import ALERTS, capture_integration_alert
 from app.models.client import Client
-from app.models.order import Order, OrderStatus, can_transition, is_item_event_superseded, EVENT_STATUS_MAP, OMS_STATUS_MAP
+from app.models.order import Order, OrderStatus, OrderType, can_transition, is_item_event_superseded, EVENT_STATUS_MAP, OMS_STATUS_MAP
 from app.models.shipment import OrderShipment
 from app.models.webhook_log import WebhookLog, WebhookDirection, WebhookProcessStatus
 from app.schemas.webhook import QpmnOrderItemEvent, QpmnPackageShippedEvent, QpmnReturnCompletedEvent, WebhookResponse
-from app.services.order import order_service
+from app.services.order import NON_CANCELLABLE_STATUSES, order_service
 from app.services.order_notifications import enqueue_status_change_email, record_status_change
 from app.tasks.notifications import notify_oms, notify_vfs
 
@@ -472,6 +472,43 @@ async def receive_order_status(
         )
         return response
 
+    # Parallel cards are still created and pushed to QPMN even when their
+    # base card is already cancelled (find_parallel_card_parent matches by
+    # source_order_id only, regardless of the base's status) — cancelling
+    # on arrival would skip QPMN ever seeing the item, so instead this waits
+    # for QPMN's order_item_received confirmation and auto-cancels then.
+    if (
+        effective_status == "order_item_received"
+        and order.type == OrderType.PARALLEL_CARD
+        and order.status not in NON_CANCELLABLE_STATUSES
+    ):
+        base_card = order_service.find_parallel_card_parent(
+            session, order.source_order_id, store_id=order.store_id
+        )
+        if base_card and base_card.status == OrderStatus.CANCELLED:
+            try:
+                order_service.cancel_order(session, order)
+            except Exception as exc:
+                logger.error(
+                    "[Webhook] Auto-cancel failed for parallel card %s (base %s cancelled): %s",
+                    order.order_id, base_card.order_id, exc,
+                )
+                _capture_qpmn_alert(
+                    "PARALLEL_CARD_AUTO_CANCEL_FAILED", order.order_id,
+                    base_order_id=base_card.order_id, error=str(exc),
+                )
+            else:
+                response = WebhookResponse(
+                    success=True,
+                    message=f"Parallel card auto-cancelled: base card {base_card.source_order_id} already cancelled",
+                )
+                inbound_log.process_status = WebhookProcessStatus.PROCESSED
+                inbound_log.details = json.dumps(response.model_dump())
+                inbound_log.updated_at = datetime.now(timezone.utc)
+                session.add(inbound_log)
+                session.commit()
+                return response
+
     # OMS/VFS-initiated cancels already set this to CANCELLED; QPMN's echo
     # confirming it is a harmless duplicate transition. Cancel notification
     # delivery is decided by whether each channel already received one
@@ -544,10 +581,12 @@ async def receive_order_status(
     )
     session.add(order)
     session.commit()
-    enqueue_status_change_email(session, order, from_status, new_status, level, webhook_msg)
 
     # Persist shipment tracking info for package_shipped events — a real,
     # queryable record instead of leaving it only inside webhook_logs.payload.
+    # Written BEFORE the email dispatch below: the rework shipped
+    # notification reads these rows, and the async Celery task must not
+    # race the INSERT.
     if is_shipped_event:
         ship_date_dt = None
         if event.shipDate is not None:
@@ -565,6 +604,8 @@ async def receive_order_status(
         session.add(shipment_record)
         session.commit()
 
+    enqueue_status_change_email(session, order, from_status, new_status, level, webhook_msg)
+
     # Mark inbound log as processed
     response = WebhookResponse(success=True, message=f"Status updated to '{new_status.value}'")
     inbound_log.process_status = WebhookProcessStatus.PROCESSED
@@ -572,6 +613,13 @@ async def receive_order_status(
     inbound_log.updated_at = datetime.now(timezone.utc)
     session.add(inbound_log)
     session.commit()
+
+    # TI-92: QPMN's own cancel event is named "order_item_canceled" (item
+    # level, single L); OMS/VFS-initiated cancels log "order_cancelled"
+    # (order level, double L — see cancel_order/_redeliver_cancel_notifications).
+    # Normalize outbound logging to "order_cancelled" regardless of who
+    # triggered it, so Webhook History shows one name per status.
+    outbound_event_status = "order_cancelled" if new_status == OrderStatus.CANCELLED else effective_status
 
     # Create outbound log (source=oms) + enqueue notify_oms
     oms_status = OMS_STATUS_MAP[new_status]
@@ -583,7 +631,7 @@ async def receive_order_status(
         store_order_id=order.store_order_id,
         store_order_item_id=str(item_id_value) if item_id_value is not None else None,
         event_id=x_qpmn_event_id,
-        event_status=effective_status,
+        event_status=outbound_event_status,
         payload={
             "orderNo": order.order_id,
             "status": oms_status,
@@ -615,7 +663,7 @@ async def receive_order_status(
             store_order_id=order.store_order_id,
             store_order_item_id=str(item_id_value) if item_id_value is not None else None,
             event_id=x_qpmn_event_id,
-            event_status=effective_status,
+            event_status=outbound_event_status,
             payload={
                 "sourceOrderId": order.source_order_id,
                 "status": new_status.value,

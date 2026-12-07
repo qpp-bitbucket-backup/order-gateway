@@ -1,7 +1,7 @@
 """Outbound notification Celery tasks."""
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from sqlmodel import Session, select
@@ -11,18 +11,66 @@ from app.core.config import settings
 from app.core.database import engine
 from app.core.rabbitmq import QUEUE_ORDER_NOTIFYING
 from app.core.sentry_alerts import ALERTS, capture_integration_alert
+from app.models.address import Address, AddressType
 from app.models.client import Client
-from app.models.notification import NotificationEmailLog, NotificationLevel
-from app.models.order import Order, OrderStatus
+from app.models.notification import (
+    NotificationEmailLog,
+    NotificationLevel,
+    RETURN_REWORK_CATEGORY,
+)
+from app.models.order import Order, OrderStatus, OrderType
+from app.models.shipment import OrderShipment
 from app.models.webhook_log import WebhookLog, WebhookProcessStatus
 from app.services.email import email_service
-from app.services.email_templates import render_order_status_email
+from app.services.email_templates import (
+    render_order_status_email,
+    render_return_request_email,
+)
 from app.services.oms import oms_service
 from app.services.order_notifications import resolve_notification_recipients
 from app.services.vfs import vfs_service
 from app.tasks.orders import _exponential_backoff
 
 logger = logging.getLogger(__name__)
+
+# Beijing time (UTC+8) for the emails' "Occurred At" display — Asia/Shanghai
+# has no daylight saving, so a fixed offset is exact year-round.
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _latest_return_request(order: Order) -> Optional[Dict[str, Any]]:
+    """The return_request payload stored on the newest order_return_requested
+    log entry (written by OrderService.return_order), or None when the order
+    has no recorded return request (e.g. a simulated transition)."""
+    for entry in reversed(order.logs or []):
+        if entry.get("action") == "order_return_requested" and entry.get("return_request"):
+            payload = entry.get("return_request")
+            return payload if isinstance(payload, dict) else None
+    return None
+
+
+def _delivery_address_dict(session: Session, order: Order) -> Optional[Dict[str, Any]]:
+    """The order's stored delivery address as a flat dict for the return
+    request email, or None when no delivery row exists."""
+    addr = session.exec(
+        select(Address).where(
+            Address.order_id == order.order_id,
+            Address.type == AddressType.DELIVERY,
+        )
+    ).first()
+    if not addr:
+        return None
+    return {
+        "name": " ".join(p for p in (addr.first_name, addr.last_name) if p),
+        "address1": addr.address1,
+        "address2": addr.address2,
+        "city": addr.city,
+        "state": addr.state,
+        "country": addr.country,
+        "postcode": addr.postcode,
+        "phone": addr.phone,
+        "email": addr.email,
+    }
 
 
 def _capture_notify_alert(channel: str, alert_key: str, order_id: Optional[str] = None, **format_args) -> None:
@@ -87,6 +135,21 @@ def notify_oms(
                 session.commit()
                 _capture_notify_alert("oms", "ORDER_NOT_FOUND", order_id, webhook_log_id=webhook_log_id)
                 return False
+
+            # Rework orders never notify OMS (business rule): every status
+            # change of a rework — dataready, QPMN webhook echoes, cancel
+            # redelivery, anything — stops here, with the outbound log left
+            # as a SKIPPED audit trail. This guard sits in the task (the
+            # single funnel every OMS dispatch goes through), so no caller
+            # needs its own check.
+            if order.type == OrderType.REWORK:
+                log.process_status = WebhookProcessStatus.SKIPPED
+                log.details = "Rework orders never notify OMS"
+                log.updated_at = datetime.now(timezone.utc)
+                session.add(log)
+                session.commit()
+                logger.info("[Celery] OMS notify skipped for rework order %s", order_id)
+                return True
 
             result = oms_service.update_order_status(
                 order=order,
@@ -224,6 +287,21 @@ def notify_vfs(
                 _capture_notify_alert("vfs", "ORDER_NOT_FOUND", order_id, webhook_log_id=webhook_log_id)
                 return False
 
+            # Rework orders never notify VFS (business rule): every status
+            # change of a rework stops here, with the outbound log left as
+            # a SKIPPED audit trail. This guard sits in the task (the single
+            # funnel every VFS dispatch goes through), so no caller needs
+            # its own check — and the SKIPPED marker also keeps the cancel
+            # redelivery logic from ever resurrecting it.
+            if order.type == OrderType.REWORK:
+                log.process_status = WebhookProcessStatus.SKIPPED
+                log.details = "Rework orders never notify VFS"
+                log.updated_at = datetime.now(timezone.utc)
+                session.add(log)
+                session.commit()
+                logger.info("[Celery] VFS notify skipped for rework order %s", order_id)
+                return True
+
             result = vfs_service.send_status_postback(
                 order=order,
                 event_status=event_status,
@@ -354,12 +432,16 @@ def _retry_or_fail_email(session: Session, nlog: NotificationEmailLog, reason: s
 )
 def notify_order_status_email(log_id: int) -> bool:
     """
-    Send the level-based order status change notification email.
+    Send the order status change notification email.
 
-    Resolves recipients from the client's ``notification_config`` for the
-    transition's level and sends one email per address via SendGrid:
+    Recipients are resolved from the client's ``notification_config`` by the
+    log row's routing key — its ``category`` for type-based rows (e.g.
+    ``return_rework``: return requests/completions and rework order status
+    changes, subject tagged ``[RETURN]``/``[REWORK]``) or its ``level`` for
+    standard level-based rows — and one email per address is sent via
+    SendGrid:
 
-    - Level disabled / unconfigured / no addresses -> log ``skipped``.
+    - Key disabled / unconfigured / no addresses -> log ``skipped``.
     - SENDGRID_API_KEY missing -> ``skipped`` (retrying cannot fix it).
     - All sends succeed -> ``processed``.
     - Any send fails -> exponential backoff retry up to
@@ -379,12 +461,22 @@ def notify_order_status_email(log_id: int) -> bool:
                 return False
 
             # The order/store data lives on the log row itself; the order is
-            # only read for the store fallback (deleted orders still notify)
-            # and the cooling-off duration snapshot on COOLING_OFF entries.
+            # read for the store fallback (deleted orders still notify), the
+            # cooling-off duration snapshot on COOLING_OFF entries, and the
+            # detailed return-flow email below.
+            is_return_flow = (
+                nlog.category == RETURN_REWORK_CATEGORY
+                and nlog.to_status in (
+                    OrderStatus.RETURNING.value,
+                    OrderStatus.RETURN_COMPLETED.value,
+                )
+            )
             store_id = nlog.store_id
             order = None
             need_order = bool(nlog.order_id) and (
-                not store_id or nlog.to_status == OrderStatus.COOLING_OFF.value
+                not store_id
+                or nlog.to_status == OrderStatus.COOLING_OFF.value
+                or is_return_flow
             )
             if need_order:
                 order = session.exec(
@@ -399,24 +491,27 @@ def notify_order_status_email(log_id: int) -> bool:
                     select(Client).where(Client.store_id == store_id)
                 ).first()
 
+            # Routing key: the notification type for type-based rows
+            # (return_rework), the level for standard level-based rows.
+            routing_key = nlog.category or nlog.level
             level = NotificationLevel(nlog.level)
             recipients = resolve_notification_recipients(
-                client.notification_config if client else None, level,
+                client.notification_config if client else None, routing_key,
             )
             nlog.recipients = recipients
 
             if not recipients:
                 nlog.process_status = WebhookProcessStatus.SKIPPED
                 nlog.details = (
-                    f"Level '{nlog.level}' not enabled for store '{store_id}' "
+                    f"Type '{routing_key}' not enabled for store '{store_id}' "
                     f"(no client config or no recipients)"
                 )
                 nlog.updated_at = datetime.now(timezone.utc)
                 session.add(nlog)
                 session.commit()
                 logger.info(
-                    "[Celery] Status email skipped for log %s (level '%s' disabled for store '%s')",
-                    log_id, nlog.level, store_id,
+                    "[Celery] Status email skipped for log %s (type '%s' disabled for store '%s')",
+                    log_id, routing_key, store_id,
                 )
                 return True
 
@@ -438,22 +533,104 @@ def notify_order_status_email(log_id: int) -> bool:
                     f"{settings.ADMIN_BASE_URL.rstrip('/')}/admin/orders/show/{nlog.order_id}"
                 )
 
-            subject, text_content, html_content = render_order_status_email(
-                order_id=nlog.order_id or "",
-                from_status=nlog.from_status or "",
-                to_status=nlog.to_status,
-                level=nlog.level,
-                message=nlog.message or "",
-                source_order_id=nlog.source_order_id or "",
-                store_name=(client.name if client else "") or (store_id or ""),
-                occurred_at=nlog.created_at.isoformat() if nlog.created_at else "",
-                view_url=view_url,
-                cooling_off_seconds=(
-                    order.cooling_off_seconds
-                    if order and nlog.to_status == OrderStatus.COOLING_OFF.value
-                    else None
-                ),
+            # Type-based rows (return_rework) tag the subject so recipients
+            # can filter after-sales mail: [RETURN] for return-flow
+            # transitions, [REWORK] for rework-order status changes. The
+            # severity level token is kept either way.
+            subject_prefix = ""
+            if nlog.category:
+                subject_prefix = (
+                    "[RETURN] "
+                    if nlog.to_status in (
+                        OrderStatus.RETURNING.value,
+                        OrderStatus.RETURN_COMPLETED.value,
+                    )
+                    else "[REWORK] "
+                )
+
+            # Occurred-at shown in Beijing time (UTC+8): the ops/customer-
+            # service recipients work in Asia/Shanghai, which has no DST, so
+            # a fixed offset is exact — and avoids the tzdata package
+            # zoneinfo would need on Windows.
+            occurred_at = (
+                nlog.created_at.astimezone(_BEIJING_TZ).isoformat()
+                if nlog.created_at else ""
             )
+
+            if is_return_flow and order:
+                # A return request/completion is a handoff to customer
+                # service: they need the full context (return
+                # type/reason/tracking, order items, original delivery
+                # address), not a status-change notice — render the
+                # detailed template (completed=True on RETURN_COMPLETED
+                # switches the intro/subject, layout stays identical).
+                subject, text_content, html_content = render_return_request_email(
+                    source_order_id=nlog.source_order_id or "",
+                    store_order_id=order.store_order_id or "",
+                    store_name=(client.name if client else "") or (store_id or ""),
+                    order_items=(order.order_data or {}).get("items") or [],
+                    return_request=_latest_return_request(order),
+                    delivery_address=_delivery_address_dict(session, order),
+                    order_status=nlog.to_status,
+                    occurred_at=occurred_at,
+                    view_url=view_url,
+                    subject_prefix="[RETURN] ",
+                    completed=nlog.to_status == OrderStatus.RETURN_COMPLETED.value,
+                )
+            else:
+                # A rework order's shipped notification carries the
+                # logistics details: the [REWORK] email reads the order's
+                # persisted OrderShipment rows (written by the
+                # package_shipped webhook handler before this dispatch).
+                shipments = None
+                if (
+                    nlog.category == RETURN_REWORK_CATEGORY
+                    and nlog.to_status == OrderStatus.SHIPPED.value
+                    and nlog.order_id
+                ):
+                    shipments = [
+                        {
+                            "carrier": row.carrier or "",
+                            "tracking_number": row.tracking_number or "",
+                            "tracking_url": row.tracking_url or "",
+                            "ship_date": (
+                                row.ship_date.astimezone(_BEIJING_TZ).strftime(
+                                    "%Y-%m-%d %H:%M"
+                                )
+                                if row.ship_date else ""
+                            ),
+                            "items": row.items or [],
+                        }
+                        for row in session.exec(
+                            select(OrderShipment)
+                            .where(OrderShipment.order_id == nlog.order_id)
+                            .order_by(OrderShipment.id)
+                        ).all()
+                    ]
+                    if shipments:
+                        logger.info(
+                            "[Celery] Rework shipped email for log %s includes "
+                            "%s shipment(s) of order %s",
+                            log_id, len(shipments), nlog.order_id,
+                        )
+                subject, text_content, html_content = render_order_status_email(
+                    order_id=nlog.order_id or "",
+                    from_status=nlog.from_status or "",
+                    to_status=nlog.to_status,
+                    level=nlog.level,
+                    message=nlog.message or "",
+                    source_order_id=nlog.source_order_id or "",
+                    store_name=(client.name if client else "") or (store_id or ""),
+                    occurred_at=occurred_at,
+                    subject_prefix=subject_prefix,
+                    view_url=view_url,
+                    cooling_off_seconds=(
+                        order.cooling_off_seconds
+                        if order and nlog.to_status == OrderStatus.COOLING_OFF.value
+                        else None
+                    ),
+                    shipments=shipments,
+                )
 
             failed = [
                 r for r in recipients

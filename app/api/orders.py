@@ -7,6 +7,7 @@ import json
 import logging
 import base64
 import httpx
+import re
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ from app.schemas.order import (
     MaskedAddress,
     SiteFlowErrorResponse,
     PlatformOrderRepublishResponse,
+    PlatformOrderReorderRequest,
+    PlatformOrderReorderResponse,
     PlatformOrderDeleteResponse,
     PlatformOrderQueryResponse,
 )
@@ -47,7 +50,19 @@ from app.models.user import User
 from app.models.address import Address as AddressModel, AddressType
 from app.models.shipment import OrderShipment
 from app.models.webhook_log import WebhookLog, WebhookDirection
-from app.services.order import order_service, OrderNotCancellableError, QPMNCancelError, UPDATABLE_STATUSES, DELETABLE_STATUSES, REPUBLISHABLE_STATUSES, parse_parallel_card_id, parallel_card_item_barcode
+from app.services.order import (
+    order_service,
+    OrderNotCancellableError,
+    QPMNCancelError,
+    ReorderValidationError,
+    ReorderConflictError,
+    UPDATABLE_STATUSES,
+    DELETABLE_STATUSES,
+    REPUBLISHABLE_STATUSES,
+    REORDERABLE_PARENT_STATUSES,
+    parse_parallel_card_id,
+    parallel_card_item_barcode,
+)
 from app.services.client import client_service
 from app.services.order_notifications import enqueue_status_change_email, record_status_change
 from app.services.sku_matching import find_sku_by_ref
@@ -83,6 +98,85 @@ def _log_response(endpoint: str, response: dict):
 
 # Endpoint label for POST /api/order, reused in DEBUG request/response logs
 _POST_ORDER_ENDPOINT = "POST /order"
+
+# VFS submits base orders as "<OMS order no>_S<shipment id>" (e.g.
+# "UAT202612011126220001_S1000008"); the OMS order number is guaranteed to
+# contain no "-digit"/"_digit" tail, so the "_S<digits>" suffix is
+# unambiguous.
+_VFS_SHIPMENT_SUFFIX_RE = re.compile(r"^(.+)_S(\d+)$")
+
+
+def _strip_vfs_shipment_suffix(source_order_id: str) -> str:
+    """Return the main part of a VFS-submitted sourceOrderId.
+
+    Base orders are stored under the OMS order number (suffix stripped), so
+    design-change re-submissions (new shipment suffix, same OMS number) land
+    on the same source_order_id and duplicate detection compares the main
+    part. Parallel-card ids (matched by ``parse_parallel_card_id``) keep
+    their full id — the version and shipping segments are load-bearing. Ids
+    without a ``_S<digits>`` tail pass through unchanged; the raw submitted
+    id stays available inside ``order_data``.
+    """
+    if parse_parallel_card_id(source_order_id):
+        return source_order_id
+    match = _VFS_SHIPMENT_SUFFIX_RE.match(source_order_id)
+    return match.group(1) if match else source_order_id
+
+
+def _find_order_for_vfs_cancel(
+    session: Session,
+    source_account: str,
+    source_order_id: str,
+    store_id: Optional[str],
+) -> Optional[Order]:
+    """Resolve the cancel target for the VFS SiteFlow cancel endpoint.
+
+    Two-step lookup honouring the intake normalization
+    (``_strip_vfs_shipment_suffix``): current orders are stored under the
+    main part (legacy rows under the full id), so
+
+    1. try the id exactly as submitted — live rows first, cancelled rows
+       second (so an already-cancelled order keeps yielding the historical
+       409 "status does not allow cancellation" instead of 404);
+    2. when nothing matches, retry with the main part. A row found this way
+       must carry the submitted id in ``order_data["sourceOrderId"]`` (the
+       raw VFS submission with its shipment suffix is preserved there):
+       a mismatch means the requested shipment's order does not exist —
+       e.g. a design change created a new shipment order — and the cancel
+       must not touch the live order of another shipment, so the lookup
+       returns None (the endpoint reports 404 not found).
+    """
+    def _lookup(order_id: str, live_only: bool) -> Optional[Order]:
+        query = select(Order).where(
+            (Order.source_account == source_account)
+            & (Order.source_order_id == order_id)
+        )
+        if live_only:
+            query = query.where(Order.status != OrderStatus.CANCELLED)
+        if store_id:
+            query = query.where(Order.store_id == store_id)
+        return session.exec(query).first()
+
+    order = _lookup(source_order_id, live_only=True) or _lookup(source_order_id, live_only=False)
+    if order is not None:
+        return order
+
+    main_id = _strip_vfs_shipment_suffix(source_order_id)
+    if main_id == source_order_id:
+        return None
+    order = _lookup(main_id, live_only=True) or _lookup(main_id, live_only=False)
+    if order is None:
+        return None
+    submitted_id = (order.order_data or {}).get("sourceOrderId")
+    if submitted_id != source_order_id:
+        logger.info(
+            "[PUT /order/cancel] Order found via main part '%s' but its "
+            "order_data.sourceOrderId '%s' != requested '%s' — different "
+            "shipment, treating as not found",
+            main_id, submitted_id, source_order_id,
+        )
+        return None
+    return order
 
 
 # Mapping from internal OrderStatus to external status exposed via API.
@@ -143,9 +237,23 @@ def _with_parallel_card_barcodes(order_data: Optional[dict], barcode: Optional[s
 
 def _parallel_parent_refs(session: Session, order: Order) -> tuple:
     """Return ``(parent_order_id, parent_source_order_id, parent_store_order_id)``
-    for a parallel-card order, or all-``None`` for base-card orders / missing
-    parents.
+
+    For a parallel-card order the refs point at its base card (resolved from
+    the id); for a rework order they come from the ``order_data.rework``
+    metadata written at creation (the order this one redoes). Base-card
+    orders / missing parents yield all ``None``.
     """
+    if order.type == OrderType.REWORK:
+        # The "rework" metadata key was renamed from "reorder" before
+        # release — read the new key first, fall back to the old one for
+        # rows created before the rename.
+        data = order.order_data or {}
+        meta = data.get("rework") or data.get("reorder") or {}
+        return (
+            meta.get("parent_order_id"),
+            meta.get("parent_source_order_id"),
+            meta.get("parent_store_order_id"),
+        )
     if order.type != OrderType.PARALLEL_CARD:
         return (None, None, None)
     parent = order_service.find_parallel_card_parent(
@@ -309,11 +417,13 @@ def validate_order(
     # Perform validation logic
     validation_errors: list = []
 
-    # Check for duplicate source_order_id (CANCELLED/ERRORED orders are
-    # excluded — see order_service.check_duplicate).
+    # Check for duplicate source_order_id, comparing the main part of the
+    # submitted id (VFS "_S<shipment>" suffix stripped — same rule as
+    # submit_order, so validation predicts the submit outcome).
+    # CANCELLED/ERRORED orders are excluded — see order_service.check_duplicate.
     existing_order = order_service.check_duplicate(
         session,
-        source_order_id=request.orderData.sourceOrderId,
+        source_order_id=_strip_vfs_shipment_suffix(request.orderData.sourceOrderId),
         store_id=store_id,
     )
     if existing_order:
@@ -519,6 +629,16 @@ def submit_order(
     exists for this store, the API returns HTTP **400** with a SiteFlow-compatible
     error response.
 
+    **VFS shipment suffix:** VFS submits base orders as
+    `<OMS order no>_S<shipment id>` (e.g. `UAT202612011126220001_S1000008`).
+    The `_S<digits>` suffix is stripped at intake, so the order is stored
+    under the OMS order number (the "main part"; the raw submitted id stays
+    in `order_data`). Design-change re-submissions therefore compare the
+    main part: a new shipment id under an OMS number whose order is not yet
+    cancelled is rejected as a duplicate, while a cancelled predecessor
+    frees the id. Parallel-card ids (`aaaaaaa[-_]b_Sccccc`) keep their full
+    id — the version and shipping segments are load-bearing.
+
     **SKU validation:** Every item's `sku` must resolve to an active SKU in the
     client's store via its `source_sku` pattern (exact or regex match, same
     rule as POST /order/validate). Unresolvable SKUs yield HTTP **400** with a
@@ -572,10 +692,24 @@ def submit_order(
     if release_store_id:
         store_id = release_store_id
     try:
+        # VFS submits base orders as "<OMS order no>_S<shipment id>" —
+        # normalize to the main part so duplicate detection and the stored
+        # source_order_id both key on the OMS order number: a design-change
+        # re-submission (new shipment suffix, same OMS number) lands on the
+        # same id and is rejected while the old order is not cancelled.
+        # Parallel-card ids keep their full id; the raw submission stays in
+        # order_data.
+        source_order_id = _strip_vfs_shipment_suffix(request.orderData.sourceOrderId)
+        if source_order_id != request.orderData.sourceOrderId:
+            logger.info(
+                "[submit_order] VFS sourceOrderId '%s' normalized to main part '%s'",
+                request.orderData.sourceOrderId, source_order_id,
+            )
+
         # Check for duplicate (idempotency)
         existing_order = order_service.check_duplicate(
             session,
-            source_order_id=request.orderData.sourceOrderId,
+            source_order_id=source_order_id,
             store_id=store_id,
         )
         if existing_order:
@@ -731,11 +865,11 @@ def submit_order(
             if file_errors:
                 return _validation_failed(file_errors)
 
-        # Create order via service
+        # Create order via service (stored under the normalized main part)
         order = order_service.create_order(
             session,
             source_account=request.destination.name,
-            source_order_id=request.orderData.sourceOrderId,
+            source_order_id=source_order_id,
             destination=request.destination.model_dump(),
             order_data=request.orderData.model_dump(),
             store_id=store_id,
@@ -1301,6 +1435,13 @@ def cancel_order(
     Attempts to cancel an order that hasn't been completed or shipped.
     Only allows cancellation of orders belonging to the authenticated client's store.
 
+    **sourceOrderId resolution** (see ``_find_order_for_vfs_cancel``): the id
+    is matched exactly first (legacy rows store the full
+    ``<OMS no>_S<shipment>`` id); when nothing matches, the main part
+    (suffix stripped) is tried and the found order must carry the submitted
+    id in ``order_data.sourceOrderId`` — a mismatch (different shipment,
+    e.g. after a design change) is reported as not found.
+
     Error responses follow the HP SiteFlow API format:
     ``{"success": false, "error": {"message": "...", "name": "...", "code": 404}}``
 
@@ -1313,28 +1454,11 @@ def cancel_order(
     """
     _log_request("PUT /order/cancel", {"source_account": source_account, "source_order_id": source_order_id})
     try:
-        # Find order by source account and source order ID, preferring the
-        # LIVE order: a redelivered sourceOrderId (old order cancelled, new
-        # order processing) must resolve to the new order — .first() alone
-        # can hit either row. When no live order exists, fall back to any
-        # row so an already-cancelled order keeps yielding the historical
-        # 409 "status does not allow cancellation" instead of 404.
-        live_query = select(Order).where(
-            (Order.source_account == source_account)
-            & (Order.source_order_id == source_order_id)
-            & (Order.status != OrderStatus.CANCELLED)
-        )
-        if store_id:
-            live_query = live_query.where(Order.store_id == store_id)
-        order = session.exec(live_query).first()
-        if not order:
-            query = select(Order).where(
-                (Order.source_account == source_account)
-                & (Order.source_order_id == source_order_id)
-            )
-            if store_id:
-                query = query.where(Order.store_id == store_id)
-            order = session.exec(query).first()
+        # Two-step target resolution: exact id first, then the main part
+        # (current orders are stored under the OMS order number) with an
+        # order_data.sourceOrderId consistency check — see
+        # _find_order_for_vfs_cancel.
+        order = _find_order_for_vfs_cancel(session, source_account, source_order_id, store_id)
 
         if not order:
             detail = (
@@ -1770,6 +1894,136 @@ def platform_republish_order(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to republish order: {str(e)}",
+        )
+
+
+@jwt_router.post("/orders/{order_id}/reorder", response_model=PlatformOrderReorderResponse)
+def platform_reorder_order(
+    order_id: str,
+    request: PlatformOrderReorderRequest,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_editor_or_above),
+):
+    """
+    Reorder Order (JWT) — create a rework of an order.
+
+    Requires JWT Bearer token with editor or admin role. EDITOR users can
+    only reorder orders belonging to their own store; ADMIN is unrestricted.
+
+    A rework is a NEW production order (type ``rework``) derived from the
+    parent order identified by *order_id*:
+
+    - **sourceOrderId**: ``RE-{sequence}-{root sourceOrderId}`` where the
+      root is the parent base order's id and the sequence counts that
+      order's existing reworks (any status, never reused), e.g. the first
+      rework of ``X`` → ``RE-1-X``, a second rework of ``X`` →
+      ``RE-2-X``.
+    - **Items**: ``items`` omitted or empty = full rework (every parent
+      item at its original quantity). Otherwise each selector identifies
+      one parent item by ``sourceItemId`` (preferred) or 0-based
+      ``itemIndex`` — exactly one — with a ``quantity`` between 1 and the
+      parent item's quantity.
+    - **Shipping address**: defaults to the parent order's stored address;
+      an optional ``shipTo`` object replaces the delivery address
+      (address1/town/postcode/isoCountry required).
+    - **Design files**: reused from the parent's QPMN file-library uploads
+      (the original OSS component URLs have expired) — the parent's own
+      data is never modified.
+    - **Notifications**: the rework enters the normal publish → validate
+      → push pipeline, but NONE of its status changes are ever notified
+      to VFS or OMS (internal email notifications still fire).
+
+    Allowed parent statuses: produced, shipped, returning,
+    returncompleted. Only base_card orders can be reworked — parallel-card
+    and rework orders cannot (a redo of a redo is not supported).
+    """
+    # Outside the try block so the 403 for out-of-scope stores is not
+    # swallowed into a 500 by the generic exception handler below.
+    scoped_store_id = resolve_scoped_store_id(current_user)
+    try:
+        parent = order_service.get_order_by_id(session, order_id, store_id=scoped_store_id)
+        if not parent:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order with ID '{order_id}' not found",
+            )
+
+        if parent.type == OrderType.PARALLEL_CARD:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Order with ID '{order_id}' is a parallel-card order and cannot "
+                    "be reworked; parallel cards are re-submitted via their own "
+                    "version-chain flow"
+                ),
+            )
+
+        if parent.type == OrderType.REWORK:
+            rework_meta = (
+                (parent.order_data or {}).get("rework")
+                or (parent.order_data or {}).get("reorder")
+                or {}
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Order with ID '{order_id}' is itself a rework and cannot be "
+                    "reworked; place a new rework on the original base order "
+                    f"('{rework_meta.get('root') or 'unknown'}')"
+                ),
+            )
+
+        if parent.status not in REORDERABLE_PARENT_STATUSES:
+            allowed = ", ".join(sorted(s.value for s in REORDERABLE_PARENT_STATUSES))
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Order with ID '{order_id}' has status '{parent.status.value}' and "
+                    f"cannot be reworked; only {allowed} orders can be reworked"
+                ),
+            )
+
+        order = order_service.create_reorder_order(
+            session,
+            parent=parent,
+            selectors=[selector.model_dump() for selector in request.items] if request.items else None,
+            ship_to=request.shipTo.model_dump() if request.shipTo else None,
+            created_by=current_user.username,
+        )
+
+        return PlatformOrderReorderResponse(
+            success=True,
+            message=(
+                f"Rework '{order.source_order_id}' of order '{parent.source_order_id}' "
+                "created and queued for publishing"
+            ),
+            orderId=order.order_id,
+            sourceOrderId=order.source_order_id,
+            parentSourceOrderId=parent.source_order_id,
+            status=order.status.value,
+            type=order.type.value,
+        )
+
+    except ReorderValidationError as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Reorder validation failed: {str(e)}",
+        )
+    except ReorderConflictError as e:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        logger.error(f"[API] Reorder order failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create rework order: {str(e)}",
         )
 
 

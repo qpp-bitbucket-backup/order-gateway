@@ -17,7 +17,7 @@ from app.api import orders as orders_api
 from app.core.auth_oneflow import verify_oneflow_auth, get_client_store_id
 from app.core.database import get_session
 from app.main import app
-from app.models.order import Order
+from app.models.order import Order, OrderStatus
 from app.models.product import Sku
 
 
@@ -154,3 +154,95 @@ def test_parallel_card_skips_sku_validation(client_session):
         ))
     assert resp.status_code == 200
     create_mock.assert_called_once()
+    # Parallel-card ids keep their full id — the version and shipping
+    # segments are load-bearing, no "_S" suffix stripping.
+    assert create_mock.call_args.kwargs["source_order_id"] == "base-1_S1055"
+
+
+def _add_order(session, source_order_id, status):
+    session.add(Order(
+        order_id=f"ord-{source_order_id}", source_account="qpmn",
+        source_order_id=source_order_id, status=status,
+    ))
+    session.commit()
+
+
+class TestVfsShipmentSuffix:
+    """VFS submits base orders as "<OMS order no>_S<shipment id>": the
+    suffix is stripped at intake so the order is stored under the OMS order
+    number, and design-change re-submissions (new shipment suffix) compare
+    against the main part."""
+
+    def test_suffix_stripped_on_submit(self, client_session):
+        client, session = client_session
+        _add_sku(session, "PC-123")
+        created = Order(order_id="ord-new", source_account="qpmn",
+                        source_order_id="UAT202612011126220001")
+        with patch.object(
+            orders_api.order_service, "create_order", return_value=created
+        ) as create_mock, patch.object(
+            orders_api.oss_service, "upload_json_and_get_url",
+            return_value="https://oss/url",
+        ):
+            resp = client.post("/api/order", json=_payload(
+                source_order_id="UAT202612011126220001_S1000008",
+                items=[{"sku": "PC-123"}],
+            ))
+        assert resp.status_code == 200
+        kwargs = create_mock.call_args.kwargs
+        # stored under the main part ...
+        assert kwargs["source_order_id"] == "UAT202612011126220001"
+        # ... while the raw VFS submission (with the shipment id) is kept
+        assert kwargs["order_data"]["sourceOrderId"] == "UAT202612011126220001_S1000008"
+
+    def test_design_change_blocked_while_main_order_active(self, client_session):
+        client, session = client_session
+        _add_order(session, "UAT202612011126220001", OrderStatus.PENDING)
+        with patch.object(orders_api.order_service, "create_order") as create_mock:
+            resp = client.post("/api/order", json=_payload(
+                source_order_id="UAT202612011126220001_S1000021",
+                items=[{"sku": "PC-123"}],
+            ))
+        # The old order (same OMS number) was never cancelled — the new
+        # shipment id must be rejected as a duplicate of the main part.
+        _assert_validation_failed(resp, [{
+            "path": "orderData.sourceOrderId",
+            "message": "Source Order ID already exists",
+        }])
+        create_mock.assert_not_called()
+
+    def test_design_change_allowed_after_cancel(self, client_session):
+        client, session = client_session
+        _add_sku(session, "PC-123")
+        _add_order(session, "UAT202612011126220001", OrderStatus.CANCELLED)
+        created = Order(order_id="ord-new", source_account="qpmn",
+                        source_order_id="UAT202612011126220001")
+        with patch.object(
+            orders_api.order_service, "create_order", return_value=created
+        ) as create_mock, patch.object(
+            orders_api.oss_service, "upload_json_and_get_url",
+            return_value="https://oss/url",
+        ):
+            resp = client.post("/api/order", json=_payload(
+                source_order_id="UAT202612011126220001_S1000021",
+                items=[{"sku": "PC-123"}],
+            ))
+        assert resp.status_code == 200
+        assert create_mock.call_args.kwargs["source_order_id"] == "UAT202612011126220001"
+
+    def test_plain_id_without_suffix_unchanged(self, client_session):
+        client, session = client_session
+        _add_sku(session, "PC-123")
+        created = Order(order_id="ord-plain", source_account="qpmn",
+                        source_order_id="SO-PLAIN-1")
+        with patch.object(
+            orders_api.order_service, "create_order", return_value=created
+        ) as create_mock, patch.object(
+            orders_api.oss_service, "upload_json_and_get_url",
+            return_value="https://oss/url",
+        ):
+            resp = client.post("/api/order", json=_payload(
+                source_order_id="SO-PLAIN-1", items=[{"sku": "PC-123"}],
+            ))
+        assert resp.status_code == 200
+        assert create_mock.call_args.kwargs["source_order_id"] == "SO-PLAIN-1"
