@@ -246,6 +246,38 @@ class TestRenderOrderStatusEmail:
         assert "Status Change: new -> received" in text
         assert "new -&gt; received" in html
 
+    def test_shipments_section_rendered_when_given(self):
+        # Rework-order shipped notifications pass the order's persisted
+        # OrderShipment rows so the after-sales recipients see the
+        # logistics details.
+        subject, text, html = render_order_status_email(
+            order_id="ord-1", from_status="printed", to_status="shipped",
+            level="info", message="shipped via DHL",
+            shipments=[{
+                "carrier": "DHL", "tracking_number": "RT-777",
+                "tracking_url": "https://track.example/RT-777",
+                "ship_date": "2026-12-07 10:00",
+                "items": [{"itemId": "SKU-A", "quantity": 2}],
+            }],
+        )
+        assert subject == "[INFO] Order ord-1 Shipped"
+        assert "SHIPMENTS" in text
+        assert "Tracking: DHL / RT-777" in text
+        assert "Ship Date: 2026-12-07 10:00" in text
+        assert "Items: SKU-A x2" in text
+        assert "Tracking URL: https://track.example/RT-777" in text
+        assert "Shipments" in html
+        assert "Track the shipment" in html
+        assert 'href="https://track.example/RT-777"' in html
+
+    def test_no_shipments_section_without_data(self):
+        _, text, html = render_order_status_email(
+            order_id="ord-1", from_status="printed", to_status="shipped",
+            level="info", message="m",
+        )
+        assert "SHIPMENTS" not in text
+        assert "Shipments" not in html
+
 
 class TestEmailMutedStatuses:
     """PENDING/PROCESSING transitions never dispatch an email (high-frequency
@@ -480,4 +512,14 @@ class TestNotificationConfigSchema:
             "info": {"enabled": False, "emails": []},
             "warning": {"enabled": False, "emails": []},
             "error": {"enabled": True, "emails": ["ops@example.com"]},
+            "return_rework": {"enabled": False, "emails": []},
+        }
+
+    def test_return_rework_key_roundtrips(self):
+        config = NotificationConfig.model_validate({
+            "return_rework": {"enabled": True, "emails": ["aftersales@example.com"]},
+        })
+        assert config.return_rework.enabled is True
+        assert config.model_dump()["return_rework"] == {
+            "enabled": True, "emails": ["aftersales@example.com"],
         }

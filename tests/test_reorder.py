@@ -450,20 +450,29 @@ class TestCreateReorderValidation:
         with pytest.raises(ReorderValidationError, match="no stored delivery address"):
             _reorder(session, parent)
 
-    def test_duplicate_active_id_conflict(self, svc_env):
+    def test_duplicate_active_id_conflict(self, svc_env, monkeypatch):
+        # The duplicate guard only trips on a true race: max+1 numbering
+        # means any pre-existing chain row just bumps the sequence, so a
+        # collision requires an order inserted AFTER the sequence was
+        # computed (e.g. a VFS submission carrying the exact RE-{n}-{root}
+        # id landing between the computation and this check — the root-row
+        # FOR UPDATE lock does not serialize those). Simulate that window
+        # by making check_duplicate find the squatter.
         session = svc_env
         parent = _make_parent(session, source_order_id="UAT-207")
-        session.add(Order(
+        squatter = Order(
             order_id=str(uuid.uuid4()),
             source_account="vfs-account",
             source_order_id="RE-1-UAT-207",
             order_data={"items": []},
             status=OrderStatus.RECEIVED,
             store_id="store-1",
-            type=OrderType.REWORK,
+            type=OrderType.BASE_CARD,
             is_active=True,
-        ))
+        )
+        session.add(squatter)
         session.commit()
+        monkeypatch.setattr(order_service, "check_duplicate", lambda *a, **kw: squatter)
         with pytest.raises(ReorderConflictError, match="already taken"):
             _reorder(session, parent)
 

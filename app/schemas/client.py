@@ -12,11 +12,20 @@ class NotificationLevelSetting(BaseModel):
 
 
 class NotificationConfig(BaseModel):
-    """Order status change email notification settings, one entry per level."""
+    """Order status change email notification settings.
+
+    One entry per severity level (info/warning/error) plus the
+    ``return_rework`` notification type — an opt-in channel whose
+    subscribers receive only after-sales events: return requests
+    (returning), return completions (returncompleted) and every status
+    change of rework orders. Stored configs written before the type existed
+    parse with it disabled by default.
+    """
 
     info: NotificationLevelSetting = Field(default_factory=NotificationLevelSetting, description="INFO: normal status flow (received ... shipped)")
     warning: NotificationLevelSetting = Field(default_factory=NotificationLevelSetting, description="WARNING: order cancelled")
     error: NotificationLevelSetting = Field(default_factory=NotificationLevelSetting, description="ERROR: order failed/errored")
+    return_rework: NotificationLevelSetting = Field(default_factory=NotificationLevelSetting, description="RETURN/REWORK: return requests/completions and rework order status changes (emails tagged [RETURN]/[REWORK])")
 
 
 class ClientCreateRequest(BaseModel):
