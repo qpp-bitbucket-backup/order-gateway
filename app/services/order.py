@@ -96,14 +96,15 @@ def _qpmn_return_items(
     trailing ``-QTY<n>`` suffix, then match against the line's
     ``description`` (falling back to its ``sku`` — the exact value the push
     wrote into the line-item metadata, which is what OMS echoes back).
-    Each requested line maps to its matched QPMN line with ``qty: 1`` —
+    The requested quantity is validated (1..ordered — a request above the
+    ordered amount raises), but each matched QPMN line is returned whole:
     QPMN configurable products use "Deck of Size" instead of quantity, so
-    a line item can only be returned whole, never partially; the request's
-    ``quantity`` is ignored.
+    a line item can only be returned entire (``qty: 1``), never partially.
 
     Raises:
-        ValueError: unknown SKU, or the order's QPMN item ids missing /
-            not lining up with the pushed lines (mapping unavailable).
+        ValueError: unknown SKU, requested quantity outside 1..ordered, or
+            the order's QPMN item ids missing / not lining up with the
+            pushed lines (mapping unavailable).
     """
     qpmn_ids = order.store_order_item_ids or []
     pushed_lines = [
@@ -128,12 +129,9 @@ def _qpmn_return_items(
         raw_sku = str(req.get("sku") or "")
         match_key = _return_sku_match_key(raw_sku)
         try:
-            
-            # 由於QPMN 可配置產品使用了Deck of Size 代替了Quantity，所以只能整個訂單項取消，不能取消部分量，所以只能取消整個訂單項
-            # qty = int(req.get("quantity") or 0)
-            qty = 1
+            requested_qty = int(req.get("quantity") or 0)
         except (TypeError, ValueError):
-            qty = 0
+            requested_qty = 0
         lines = capacities.get(match_key) if match_key else None
         if not lines:
             raise ValueError(
@@ -141,11 +139,17 @@ def _qpmn_return_items(
                 f"does not match any item of order '{order.source_order_id}'"
             )
         available = sum(cap for _qid, cap in lines)
-        if qty < 1 or qty > available:
+        if requested_qty < 1 or requested_qty > available:
+            # Reject an impossible request (qty over the ordered amount)
+            # before anything reaches QPMN — OMS gets the error via the
+            # failed return_qpmn_order result.
             raise ValueError(
-                f"Partial return quantity {qty} for SKU '{raw_sku}' must be "
+                f"Partial return quantity {requested_qty} for SKU '{raw_sku}' must be "
                 f"between 1 and the ordered quantity ({available})"
             )
+        # 由於QPMN 可配置產品使用了Deck of Size 代替了Quantity，所以只能整個訂單項取消，不能取消部分量，所以只能取消整個訂單項
+        # （請求 quantity 僅作上方上限校驗，QPMN 端每項以 qty=1 整項退回）
+        qty = 1
         remaining = qty
         for entry in lines:
             if remaining <= 0:

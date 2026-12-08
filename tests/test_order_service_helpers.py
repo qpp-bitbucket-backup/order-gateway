@@ -413,7 +413,7 @@ class TestBuildQpmnReturnPayload:
         )
         # qty is always 1: QPMN configurable products use Deck of Size
         # instead of quantity, so a line can only be returned whole — the
-        # request's quantity is ignored.
+        # request's quantity is validated (1..ordered) but not mapped.
         assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
         assert payload["reason"] == "damaged"
 
@@ -499,9 +499,9 @@ class TestBuildQpmnReturnPayload:
                 order=order,
             )
 
-    def test_partial_return_requested_quantity_is_ignored(self):
-        # Deck-of-Size products can only be returned whole: a quantity over
-        # the ordered amount no longer raises — it maps to one whole line.
+    def test_partial_return_quantity_above_ordered_rejected(self):
+        # The requested quantity must lie within 1..ordered — an impossible
+        # request is rejected before anything reaches QPMN.
         order = Order(
             order_id="ord-4",
             source_account="acct",
@@ -509,14 +509,14 @@ class TestBuildQpmnReturnPayload:
             order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
             store_order_item_ids=["qpmn-item-1"],
         )
-        payload = _build_qpmn_return_payload(
-            {
-                "reason": "damaged", "isFullReturn": False,
-                "items": [{"sku": "PC-123", "quantity": 6}],
-            },
-            order=order,
-        )
-        assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
+        with pytest.raises(ValueError, match="between 1 and the ordered quantity"):
+            _build_qpmn_return_payload(
+                {
+                    "reason": "damaged", "isFullReturn": False,
+                    "items": [{"sku": "PC-123", "quantity": 6}],
+                },
+                order=order,
+            )
 
     def test_partial_return_without_item_ids_rejected(self):
         # Orders pushed before the item-id capture (or misaligned captures)
