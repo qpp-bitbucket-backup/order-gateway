@@ -1257,9 +1257,20 @@ def update_order(
                     ),
                 )
 
-            # 2. Update order_data in DB (persist new shipments, but don't bump version yet)
+            # 2. Update order_data in DB (persist new shipments, but don't
+            #    bump version yet). A parallel-card address update echoes
+            #    the base order's payload — replacing order_data wholesale
+            #    would clobber this card's own items (e.g. its PARALLEL sku
+            #    replaced by the base's). Only the shipments (the address
+            #    baseline the sync compares against) are taken from the
+            #    body; everything else keeps the stored order_data.
             if request.orderData is not None:
-                order.order_data = request.orderData.model_dump()
+                if order.type == OrderType.PARALLEL_CARD:
+                    new_data = dict(order.order_data or {})
+                    new_data["shipments"] = request.orderData.model_dump().get("shipments")
+                    order.order_data = new_data
+                else:
+                    order.order_data = request.orderData.model_dump()
             if request.destination is not None:
                 order.destination = request.destination.model_dump()
             session.add(order)

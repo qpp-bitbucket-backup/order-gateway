@@ -588,25 +588,29 @@ def notify_order_status_email(log_id: int) -> bool:
                     and nlog.to_status == OrderStatus.SHIPPED.value
                     and nlog.order_id
                 ):
-                    shipments = [
-                        {
+                    shipments = []
+                    for row in session.exec(
+                        select(OrderShipment)
+                        .where(OrderShipment.order_id == nlog.order_id)
+                        .order_by(OrderShipment.id)
+                    ).all():
+                        ship_dt = row.ship_date
+                        if ship_dt is not None and ship_dt.tzinfo is None:
+                            # The DateTime column reads back timezone-naive
+                            # UTC (SQLite and Postgres alike) — pin it to UTC
+                            # instead of letting astimezone() read it as
+                            # server-local.
+                            ship_dt = ship_dt.replace(tzinfo=timezone.utc)
+                        shipments.append({
                             "carrier": row.carrier or "",
                             "tracking_number": row.tracking_number or "",
                             "tracking_url": row.tracking_url or "",
                             "ship_date": (
-                                row.ship_date.astimezone(_BEIJING_TZ).strftime(
-                                    "%Y-%m-%d %H:%M"
-                                )
-                                if row.ship_date else ""
+                                ship_dt.astimezone(_BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+                                if ship_dt else ""
                             ),
                             "items": row.items or [],
-                        }
-                        for row in session.exec(
-                            select(OrderShipment)
-                            .where(OrderShipment.order_id == nlog.order_id)
-                            .order_by(OrderShipment.id)
-                        ).all()
-                    ]
+                        })
                     if shipments:
                         logger.info(
                             "[Celery] Rework shipped email for log %s includes "
