@@ -95,14 +95,15 @@ def _qpmn_return_items(
     OMS line SKUs are matched in the QPMN metadata-sku vocabulary: strip the
     trailing ``-QTY<n>`` suffix, then match against the line's
     ``description`` (falling back to its ``sku`` — the exact value the push
-    wrote into the line-item metadata, which is what OMS echoes back). A
-    requested quantity spanning several lines of the same product is filled
-    greedily in push order (each line capped at its own ordered quantity).
+    wrote into the line-item metadata, which is what OMS echoes back).
+    Each requested line maps to its matched QPMN line with ``qty: 1`` —
+    QPMN configurable products use "Deck of Size" instead of quantity, so
+    a line item can only be returned whole, never partially; the request's
+    ``quantity`` is ignored.
 
     Raises:
-        ValueError: unknown SKU, quantity outside 1..ordered, or the
-            order's QPMN item ids missing / not lining up with the pushed
-            lines (mapping unavailable).
+        ValueError: unknown SKU, or the order's QPMN item ids missing /
+            not lining up with the pushed lines (mapping unavailable).
     """
     qpmn_ids = order.store_order_item_ids or []
     pushed_lines = [
@@ -1463,8 +1464,12 @@ class OrderService:
                 notify_vfs_wanted = settings.OMS_CANCEL_NOTIFY_VFS
             else:
                 notify_vfs_wanted = settings.CONTENT_CANCEL_NOTIFY
+            # VFS-initiated cancels never inform OMS (comment above /
+            # docs/SITEFLOW_ORDER_CREATE_FLOW.md): the CONTENT_CANCEL_NOTIFY
+            # clause must not override that.
             notify_oms_wanted = (
-                initiated_by == "oms" or settings.CONTENT_CANCEL_NOTIFY
+                initiated_by != "vfs"
+                and (initiated_by == "oms" or settings.CONTENT_CANCEL_NOTIFY)
             )
 
             if notify_vfs_wanted:
@@ -1846,9 +1851,16 @@ class OrderService:
 
         # 1. Fetch latest addresses from OMS. Rows land under the orderNo
         #    (source_order_id) key — NOT the order's internal order_id — so
-        #    the payload builders cannot see them yet.
+        #    the payload builders cannot see them yet. Parallel cards query
+        #    with the base prefix: OMS only knows the base orderNo, never
+        #    the parallel card's own suffixed id (querying with the full id
+        #    404s in real OMS and the DEBUG stage then falls back to the
+        #    mock server's random address) — same convention as the
+        #    validate-time fetch in tasks.orders._resolve_parallel_card_addresses.
+        parsed = parse_parallel_card_id(order.source_order_id or "")
+        oms_fetch_key = parsed[0] if parsed else order.source_order_id
         oms_result = oms_service.fetch_order_addresses(
-            order.source_order_id, session, store_id=order.store_id
+            oms_fetch_key, session, store_id=order.store_id
         )
         new_delivery = oms_result.get("delivery")
 
