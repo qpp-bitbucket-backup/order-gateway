@@ -20,7 +20,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.config import settings
 from app.models.address import Address, AddressType
-from app.models.order import Order, OrderType
+from app.models.order import Order, OrderStatus, OrderType
 from app.models.product import Sku
 from app.services.order import order_service
 
@@ -149,6 +149,30 @@ class TestTopLevelFields:
         assert payload["thirdOrderNumber"] == "SO-1-v3"
         # the platform order id stays the gateway order id
         assert payload["thirdOrderId"] == "ord-1"
+
+    def test_third_order_number_suffixed_when_bare_id_claimed_at_qpmn(self, session, monkeypatch):
+        # A rework order reusing its cancelled parent's sourceOrderId: the
+        # bare number already exists at QPMN (the sibling reached QPMN
+        # before being cancelled — QPMN keeps numbers unique forever), so
+        # the push re-versions instead of colliding ("already exists").
+        _seed(session)
+        session.add(Order(
+            order_id="ord-prev", source_account="qpmn",
+            source_order_id="SO-1", store_id="store-1",
+            status=OrderStatus.CANCELLED, store_order_id="qpmn-prev",
+            version=1, order_data={"items": []},
+        ))
+        session.commit()
+
+        payload = _build(session, monkeypatch)
+
+        assert payload["thirdOrderNumber"] == "SO-1-v2"
+        # The version bump is persisted so later re-submissions stack
+        # (create_order's auto-versioning counts this order now).
+        refreshed = session.exec(
+            select(Order).where(Order.order_id == "ord-1")
+        ).one()
+        assert refreshed.version == 2
 
     def test_order_totals_price_at_ordered_quantity(self, session, monkeypatch):
         _seed(session, quantity=2)

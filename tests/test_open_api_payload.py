@@ -8,12 +8,20 @@ internal id, and the top-level externalId stays the gateway order id.
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.models.order import Order, OrderType
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
+
+from app.models.order import Order, OrderStatus, OrderType
 from app.services.order import order_service
 
 
-def _build(order=None, contexts=None):
-    """Run _build_open_api_payload with DB prep and QPMN HTTP stubbed out."""
+def _build(order=None, contexts=None, presaved=None):
+    """Run _build_open_api_payload with QPMN HTTP stubbed out.
+
+    A fresh in-memory session backs the external-order-number sibling
+    lookup; *presaved* orders are committed into it first (e.g. a
+    cancelled sibling that already claimed the bare number at QPMN).
+    """
     order = order or Order(
         order_id="ord-1", source_account="qpmn", source_order_id="SO-1",
         type=OrderType.BASE_CARD,
@@ -24,21 +32,31 @@ def _build(order=None, contexts=None):
         "properties": {},
         "customize_project": {},
     }]
-    with patch.object(
-        order_service, "_prepare_order_and_skus",
-        return_value=(order, contexts, (None, None)),
-    ), patch.object(
-        order_service, "fetch_currency_from_qpmn", return_value="USD",
-    ), patch.object(
-        order_service, "fetch_shipping_method_from_qpmn",
-        return_value="Standard",
-    ), patch.object(
-        order_service, "_address_to_open_api_payload", return_value={},
-    ), patch.object(
-        order_service, "_convert_customize_to_product_design_data",
-        return_value={"design": "x"},
-    ):
-        return order_service._build_open_api_payload(None, "ord-1")
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        for saved in presaved or []:
+            session.add(saved)
+        session.commit()
+        with patch.object(
+            order_service, "_prepare_order_and_skus",
+            return_value=(order, contexts, (None, None)),
+        ), patch.object(
+            order_service, "fetch_currency_from_qpmn", return_value="USD",
+        ), patch.object(
+            order_service, "fetch_shipping_method_from_qpmn",
+            return_value="Standard",
+        ), patch.object(
+            order_service, "_address_to_open_api_payload", return_value={},
+        ), patch.object(
+            order_service, "_convert_customize_to_product_design_data",
+            return_value={"design": "x"},
+        ):
+            return order_service._build_open_api_payload(session, "ord-1")
 
 
 def test_item_external_id_prefers_source_item_id():
@@ -84,6 +102,20 @@ def test_external_order_number_versioned_for_recreated_order():
     assert payload["externalOrderNumber"] == "SO-1-v3"
     # Local id fields are untouched
     assert payload["externalId"] == "ord-2"
+
+
+def test_external_order_number_suffixed_when_bare_id_claimed_at_qpmn():
+    # A rework order reusing its cancelled parent's sourceOrderId: the
+    # bare number already exists at QPMN (the sibling reached QPMN before
+    # being cancelled — QPMN keeps numbers unique forever), so the push
+    # re-versions instead of colliding ("already exists" rejection).
+    sibling = Order(
+        order_id="ord-prev", source_account="qpmn", source_order_id="SO-1",
+        store_id="store-1", type=OrderType.BASE_CARD,
+        status=OrderStatus.CANCELLED, store_order_id="qpmn-prev", version=1,
+    )
+    payload = _build(presaved=[sibling])
+    assert payload["externalOrderNumber"] == "SO-1-v2"
 
 
 def test_parallel_card_supplier_stock_no_unchanged():
