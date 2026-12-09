@@ -431,6 +431,7 @@ def render_return_request_email(
     # and match on that vocabulary. Mirrors _qpmn_return_items in
     # app/services/order.py.
     _qty_suffix = re.compile(r"-QTY\d+$", re.IGNORECASE)
+    _qty_num = re.compile(r"-QTY(\d+)$", re.IGNORECASE)
 
     def _line_key(item: dict) -> str:
         return str(item.get("description") or item.get("sku") or "").strip()
@@ -454,11 +455,23 @@ def render_return_request_email(
     else:
         items_heading_text = "RETURNED ITEMS (PARTIAL RETURN)"
         items_heading_html = "Returned Items (Partial Return)"
+        # Completed emails report what came back: past tense (the QTY ×
+        # quantity magnitude is shared with the request email above).
+        item_verb = "returned" if completed else "returning"
         display_items = []
         for ritem in request.get("items") or []:
             raw_sku = str(ritem.get("sku") or "?")
             match_key = _qty_suffix.sub("", raw_sku).strip()
             qty = ritem.get("quantity", "?")
+            # 與 QPMN reason 明細同一口徑（_partial_return_reason_detail）：
+            # 退貨數量 = "-QTY<n>" 後綴數量 × 請求數量（Deck of Size 可配置
+            # 產品每單位的卡數），無後綴時退回請求數量本身。
+            qty_suffix_match = _qty_num.search(raw_sku)
+            if qty_suffix_match is not None:
+                try:
+                    qty = int(qty_suffix_match.group(1)) * int(qty)
+                except (TypeError, ValueError):
+                    pass
             matched = order_by_key.get(match_key) or {}
             ordered = matched.get("quantity")
             suffix = f" of {ordered} ordered" if ordered is not None else ""
@@ -467,8 +480,8 @@ def render_return_request_email(
                 # sku), not the raw OMS "-QTY<n>" form.
                 "sku": match_key or raw_sku,
                 "description": matched.get("description") or "-",
-                "value_text": f"returning {qty}{suffix}",
-                "value_html": f"{matched.get('description') or '-'} (returning {qty}{suffix})",
+                "value_text": f"{item_verb} {qty}{suffix}",
+                "value_html": f"{matched.get('description') or '-'} ({item_verb} {qty}{suffix})",
             })
 
     if completed:
