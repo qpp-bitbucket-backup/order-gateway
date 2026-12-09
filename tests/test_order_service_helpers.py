@@ -564,6 +564,39 @@ class TestBuildQpmnReturnPayload:
                 order=order,
             )
 
+    def test_partial_return_suffixed_quantity_validated_multiplied(self):
+        # Validation uses the returned magnitude (QTY suffix x quantity),
+        # same as the QPMN reason detail — not the raw requested quantity.
+        order = Order(
+            order_id="ord-4b",
+            source_account="acct",
+            source_order_id="RET-4B",
+            order_data={"items": [
+                {"sku": "S-INT-1", "quantity": 5, "description": "Hero Card"},
+            ]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        # -QTY2 x 3 = 6 > 5 ordered -> rejected even though quantity 3
+        # alone would fit.
+        with pytest.raises(ValueError, match="Partial return quantity 6"):
+            _build_qpmn_return_payload(
+                {
+                    "reason": "damaged", "isFullReturn": False,
+                    "items": [{"sku": "Hero Card-QTY2", "quantity": 3}],
+                },
+                order=order,
+            )
+        # -QTY2 x 2 = 4 <= 5 -> accepted, whole line (qty 1).
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "Hero Card-QTY2", "quantity": 2}],
+            },
+            order=order,
+        )
+        assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
+        assert payload["reason"] == "damaged；部分退貨 Hero Card * 4"
+
 
 class TestReturnLocalRejectWording:
     """OG's own validation rejects (unknown SKU / over-quantity) happen

@@ -314,7 +314,9 @@ class TestTaskRouting:
         # description), enriched with the ordered quantity.
         assert "RETURNED ITEMS (PARTIAL RETURN)" in body
         assert "Greeting card" in body              # normalized match key
-        assert "returning 2 of 5 ordered" in body
+        # Returned magnitude matches the QPMN reason detail: the -QTY2
+        # deck count times the requested quantity 2 -> 4 (of 5 ordered).
+        assert "returning 4 of 5 ordered" in body
         assert "Postcard" not in body               # SKU-B is not being returned
         assert "1 Main St" in body                  # original delivery address
         assert "New York" in body
@@ -486,6 +488,31 @@ class TestReturnRequestTemplate:
         assert "Returned Items (Partial Return)" in html
         assert "View Order Details" in html
 
+    def test_completed_email_items_use_returned_tense_and_multiplied_qty(self):
+        from app.services.email_templates import render_return_request_email
+        subject, text, html = render_return_request_email(
+            source_order_id="SRC-1",
+            store_order_id="qpmn-1",
+            store_name="Store A",
+            order_items=[{"sku": "S-INTERNAL-1", "quantity": 5, "description": "Hero Card"}],
+            return_request={
+                "reason": "Damaged", "isFullReturn": False,
+                "items": [{"sku": "Hero Card-QTY2", "quantity": 2}],
+            },
+            delivery_address=None,
+            completed=True,
+        )
+        assert subject == "Return Completed - Order SRC-1"
+        # Same multiplied magnitude as the request email (-QTY2 x 2 = 4),
+        # reported in past tense on the completed notice.
+        assert "RETURNED ITEMS (PARTIAL RETURN)" in text
+        assert "returned 4 of 5 ordered" in text
+        assert "returning" not in text
+        assert "Hero Card (returned 4 of 5 ordered)" in html
+        assert "returning" not in html
+        # No logistics handoff notice on completions.
+        assert "Dongguan" not in text and "Dongguan" not in html
+
     def test_partial_return_falls_back_to_sku_without_description(self):
         from app.services.email_templates import render_return_request_email
         subject, text, _ = render_return_request_email(
@@ -494,7 +521,8 @@ class TestReturnRequestTemplate:
             return_request={
                 "reason": "Damaged",
                 "isFullReturn": False,
-                "items": [{"sku": "RAW-SKU-QTY2", "quantity": 2}],
+                # -QTY2 deck count x requested quantity 1 -> 2 returned.
+                "items": [{"sku": "RAW-SKU-QTY2", "quantity": 1}],
             },
             delivery_address=None,
         )
