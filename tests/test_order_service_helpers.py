@@ -15,6 +15,7 @@ from app.services.order import (
     SHIPMENT_CANCELLABLE_STATUSES,
     UPDATABLE_STATUSES,
     OrderNotCancellableError,
+    QPMNReturnError,
     _build_qpmn_return_payload,
     order_service,
     parse_parallel_card_id,
@@ -415,7 +416,9 @@ class TestBuildQpmnReturnPayload:
         # instead of quantity, so a line can only be returned whole — the
         # request's quantity is validated (1..ordered) but not mapped.
         assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
-        assert payload["reason"] == "damaged"
+        # The reason carries the returned detail: no -QTY suffix -> the
+        # plain requested quantity.
+        assert payload["reason"] == "damaged；部分退貨 PC-123 * 2"
 
     def test_partial_return_strips_qty_suffix_and_matches_description(self):
         # OMS reports SKUs in the QPMN metadata-sku vocabulary (the line's
@@ -439,8 +442,51 @@ class TestBuildQpmnReturnPayload:
             order=order,
         )
         # Whole-item return: the -QTY suffix is stripped for matching but
-        # the mapped line always carries qty 1.
+        # the mapped line always carries qty 1. The reason detail keeps the
+        # deck count: 2 (QTY suffix) x 2 (quantity) = 4.
         assert payload["items"] == [{"id": "qpmn-item-1", "qty": 1}]
+        assert payload["reason"] == "damaged；部分退貨 Hero Card * 4"
+
+    def test_partial_return_reason_detail_multiple_lines(self):
+        order = Order(
+            order_id="ord-6",
+            source_account="acct",
+            source_order_id="RET-6",
+            order_data={"items": [
+                {"sku": "S-INTERNAL-1", "quantity": 5, "description": "Hero Card"},
+                {"sku": "S-INTERNAL-2", "quantity": 3, "description": "Villain Card"},
+            ]},
+            store_order_item_ids=["qpmn-item-1", "qpmn-item-2"],
+        )
+        payload = _build_qpmn_return_payload(
+            {
+                "reason": "damaged", "isFullReturn": False,
+                "items": [
+                    {"sku": "Hero Card-QTY2", "quantity": 2},
+                    {"sku": "Villain Card-QTY3", "quantity": 1},
+                ],
+            },
+            order=order,
+        )
+        # Each line's segment is "；"-joined after the original reason.
+        assert payload["reason"] == (
+            "damaged；部分退貨 Hero Card * 4；部分退貨 Villain Card * 3"
+        )
+
+    def test_partial_return_without_reason_leads_with_detail(self):
+        order = Order(
+            order_id="ord-7",
+            source_account="acct",
+            source_order_id="RET-7",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        payload = _build_qpmn_return_payload(
+            {"isFullReturn": False, "items": [{"sku": "PC-123", "quantity": 2}]},
+            order=order,
+        )
+        # No original reason: no leading "；" separator.
+        assert payload["reason"] == "部分退貨 PC-123 * 2"
 
     def test_partial_return_falls_back_to_sku_when_no_description(self):
         order = Order(
@@ -517,6 +563,63 @@ class TestBuildQpmnReturnPayload:
                 },
                 order=order,
             )
+
+
+class TestReturnLocalRejectWording:
+    """OG's own validation rejects (unknown SKU / over-quantity) happen
+    BEFORE any QPMN call — the error wording must not blame a "QPMN return
+    API" failure (previously "QPMN return API failed (HTTP None): ...")."""
+
+    @staticmethod
+    def _sqlite_session():
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        return Session(engine)
+
+    def _shipped_order(self, session):
+        order = Order(
+            order_id="ord-r",
+            source_account="acct",
+            source_order_id="RET-R",
+            status=OrderStatus.SHIPPED,
+            store_id="store-1",
+            order_data={"items": [{"sku": "PC-123", "quantity": 5}]},
+            store_order_item_ids=["qpmn-item-1"],
+        )
+        session.add(order)
+        session.commit()
+        return order
+
+    def test_unknown_sku_reject_wording(self):
+        session = self._sqlite_session()
+        order = self._shipped_order(session)
+
+        with pytest.raises(QPMNReturnError, match="Return request rejected: Partial return SKU 'NOPE'"):
+            order_service.return_order(session, order, return_payload={
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "NOPE", "quantity": 1}],
+            })
+
+        entry = (order.logs or [])[-1]
+        assert entry["action"] == "return_rejected"
+        assert "QPMN return API" not in entry["message"]
+        # Nothing moved — still shipped, no return request recorded.
+        session.refresh(order)
+        assert order.status == OrderStatus.SHIPPED
+
+    def test_over_quantity_reject_wording(self):
+        session = self._sqlite_session()
+        order = self._shipped_order(session)
+
+        with pytest.raises(QPMNReturnError, match="Return request rejected: Partial return quantity 6"):
+            order_service.return_order(session, order, return_payload={
+                "reason": "damaged", "isFullReturn": False,
+                "items": [{"sku": "PC-123", "quantity": 6}],
+            })
+
+        entry = (order.logs or [])[-1]
+        assert entry["action"] == "return_rejected"
+        assert "HTTP None" not in entry["message"]
 
     def test_partial_return_without_item_ids_rejected(self):
         # Orders pushed before the item-id capture (or misaligned captures)
