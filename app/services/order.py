@@ -2141,18 +2141,42 @@ class OrderService:
     # Order push payload builders (legacy & open API)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def qpmn_external_order_number(order: Order) -> str:
+    def qpmn_external_order_number(self, session: Session, order: Order) -> str:
         """Return the QPMN-facing unique order number for *order*.
 
         QPMN enforces uniqueness on externalOrderNumber across ALL orders,
         including cancelled ones, while the gateway reuses the same local
         source_order_id when an artwork update cancels and recreates an
-        order. Recreated orders carry ``version > 1`` (seeded by
-        ``create_order``), so their QPMN-facing number gets a ``-vN``
-        suffix; first submissions keep the bare source_order_id.
+        order. Orders with ``version > 1`` carry a ``-vN`` suffix; first
+        submissions keep the bare source_order_id — unless another order
+        has already claimed that bare number at QPMN: a same-store sibling
+        with a ``store_order_id`` reached QPMN (cancelled and soft-deleted
+        siblings included — QPMN never frees numbers), e.g. a rework order
+        reusing its parent's source_order_id. The order is then
+        re-versioned to the next free slot (mirroring create_order's
+        auto-versioning) so its number gets the ``-vN`` suffix and later
+        re-submissions stack on top instead of colliding.
         """
         if order.version and order.version > 1:
+            return f"{order.source_order_id}-v{order.version}"
+        claimed_query = select(func.max(Order.version)).where(
+            Order.source_order_id == order.source_order_id,
+            Order.order_id != order.order_id,
+            Order.store_order_id.is_not(None),
+        )
+        if order.store_id:
+            claimed_query = claimed_query.where(Order.store_id == order.store_id)
+        claimed_max = session.exec(claimed_query).first() or 0
+        if claimed_max >= 1:
+            order.version = max(claimed_max, order.version or 1) + 1
+            session.add(order)
+            session.commit()
+            logger.info(
+                "[OrderService] QPMN order number '%s' already claimed by another "
+                "order; re-versioned order %s to %s (number '%s-v%s')",
+                order.source_order_id, order.order_id, order.version,
+                order.source_order_id, order.version,
+            )
             return f"{order.source_order_id}-v{order.version}"
         return order.source_order_id
 
@@ -2533,7 +2557,7 @@ class OrderService:
         )
         payload = {
             "thirdOrderId": order.order_id,
-            "thirdOrderNumber": self.qpmn_external_order_number(order),
+            "thirdOrderNumber": self.qpmn_external_order_number(session, order),
             "items": line_items,
             "currency": self.fetch_currency_from_qpmn(order.store_id),
             "shippingMethod": self.fetch_shipping_method_from_qpmn(order.store_id),
@@ -2606,7 +2630,7 @@ class OrderService:
         payload_currency = self.fetch_currency_from_qpmn(order.store_id)
         payload = {
             "externalId": order.order_id,
-            "externalOrderNumber": self.qpmn_external_order_number(order),
+            "externalOrderNumber": self.qpmn_external_order_number(session, order),
             "shippingMethod": self.fetch_shipping_method_from_qpmn(order.store_id),
             "paymentMethod": settings.QPMN_PAYMENT_METHOD,
             "currency": payload_currency,
