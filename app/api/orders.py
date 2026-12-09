@@ -1801,8 +1801,10 @@ def platform_republish_order(
     An order may only be republished when:
     - its status is ``received`` or ``failed``, and
     - it has no ``storeOrderId`` yet (never successfully accepted by QPMN), and
-    - no other order in the same store shares its ``sourceOrderId`` (would
-      otherwise create a duplicate push on the QPMN side).
+    - no other order in the same store shares its ``sourceOrderId``
+      (cancelled/errored siblings don't count — they free the id, same
+      rule as submission-time duplicate checking) — otherwise the
+      republish would create a duplicate push on the QPMN side.
 
     When both conditions hold, the order status is reset to ``received`` and
     a new publish task is enqueued to the ``order_publishing`` queue, which
@@ -1844,11 +1846,15 @@ def platform_republish_order(
         # Condition 3: no other order in the same store may share this
         # source_order_id. SQL ``NULL = NULL`` never matches, so orders
         # without a store are compared through ``IS NULL`` instead.
-        # Soft-deleted orders (is_active=false) no longer occupy their
-        # source_order_id (mirrors check_duplicate) and are ignored here.
+        # CANCELLED / ERRORED siblings are excluded — they free the
+        # source_order_id for reuse, exactly like the submission-time
+        # check_duplicate (the artwork-update flow cancels an order and
+        # immediately re-creates one with the same id). Soft-deleted orders
+        # (is_active=false) are ignored for the same reason.
         duplicate_query = select(Order).where(
             Order.source_order_id == order.source_order_id,
             Order.order_id != order.order_id,
+            Order.status.not_in([OrderStatus.CANCELLED, OrderStatus.ERRORED]),
             Order.is_active.is_(True),
         )
         if order.store_id:
