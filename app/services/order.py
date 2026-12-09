@@ -68,6 +68,7 @@ def _capture_shipment_cancel_alert(alert_key: str, order_id: Optional[str] = Non
 # "-QTY<n>" suffix carrying the quantity. Strip the suffix and match on
 # that vocabulary. Mirrored in app/services/email_templates.py.
 _RETURN_QTY_SUFFIX_RE = re.compile(r"-QTY\d+$", re.IGNORECASE)
+_RETURN_QTY_NUM_RE = re.compile(r"-QTY(\d+)$", re.IGNORECASE)
 
 
 def _return_sku_match_key(oms_sku: Any) -> str:
@@ -78,6 +79,30 @@ def _return_sku_match_key(oms_sku: Any) -> str:
 def _return_line_match_key(line: Dict[str, Any]) -> str:
     """Match key of an order line: the metadata sku pushed to QPMN."""
     return str(line.get("description") or line.get("sku") or "").strip()
+
+
+def _partial_return_reason_detail(requested: List[Dict[str, Any]]) -> str:
+    """Per-item return detail appended to a partial return's QPMN reason:
+    "部分退貨 {sku 無後綴部分} * {QTY 後綴數量 * quantity}".
+
+    OMS line SKUs carry a trailing ``-QTY<n>`` (the per-unit card count of
+    a QPMN configurable product — Deck of Size), so the returned magnitude
+    is that count times the requested line quantity. A SKU without the
+    suffix falls back to the plain requested quantity. Segments are
+    "；"-joined when several lines are returned.
+    """
+    segments: List[str] = []
+    for req in requested:
+        raw_sku = str(req.get("sku") or "")
+        stem = _return_sku_match_key(raw_sku)
+        try:
+            qty = int(req.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        match = _RETURN_QTY_NUM_RE.search(raw_sku)
+        total = int(match.group(1)) * qty if match else qty
+        segments.append(f"部分退貨 {stem} * {total}")
+    return "；".join(segments)
 
 
 def _qpmn_return_items(
@@ -180,25 +205,35 @@ def _build_qpmn_return_payload(
     Partial returns (``isFullReturn=false``) resolve each requested SKU
     onto the order's QPMN line ids via ``_qpmn_return_items`` — the
     SKU-to-QPMN-item-id mapping TI-72 originally lacked, now built from
-    ``order.store_order_item_ids`` (captured at push time).
+    ``order.store_order_item_ids`` (captured at push time). Their ``reason``
+    also carries the returned detail appended (see
+    ``_partial_return_reason_detail``): "damaged；部分退貨 Hero Card * 4".
 
     Raises:
         ValueError: unmappable partial returns (unknown SKU, quantity
             above the ordered amount, or missing/misaligned QPMN item ids).
     """
+    is_partial = not return_payload.get("isFullReturn", True)
+    requested_items = (return_payload.get("items") or []) if is_partial else []
     qpmn_payload: Dict[str, Any] = {}
-    if return_payload.get("reason"):
-        qpmn_payload["reason"] = return_payload["reason"]
+    reason = str(return_payload.get("reason") or "")
 
-    if not return_payload.get("isFullReturn", True):
+    if is_partial:
         if order is None:
             raise ValueError(
                 "Partial return (isFullReturn=false) cannot be mapped "
                 "without the order"
             )
         qpmn_payload["items"] = _qpmn_return_items(
-            order, return_payload.get("items") or [],
+            order, requested_items,
         )
+        # 部分退貨在 reason 後追加退貨明細（SKU 去後綴 * QTY 後綴數量×quantity）
+        detail = _partial_return_reason_detail(requested_items)
+        if detail:
+            reason = f"{reason}；{detail}" if reason else detail
+
+    if reason:
+        qpmn_payload["reason"] = reason
 
     tracking_number = return_payload.get("trackingNumber")
     if tracking_number:
@@ -206,8 +241,6 @@ def _build_qpmn_return_payload(
             "trackingNumber": tracking_number,
             "carrierName": return_payload.get("carrierName"),
         }]
-    print("--------------------------------------------")
-    print(qpmn_payload)
     return qpmn_payload
 
 
@@ -1628,7 +1661,12 @@ class OrderService:
             qpmn_payload = _build_qpmn_return_payload(return_payload or {}, order=order)
         except ValueError as exc:
             logger.warning("[OrderService] Cannot build QPMN return payload for order %s: %s", order.order_id, exc)
-            return {"success": False, "status_code": None, "error": str(exc)}
+            # local_reject: OG's own validation refused the request — no QPMN
+            # call was attempted (see return_order's failure branch).
+            return {
+                "success": False, "status_code": None, "error": str(exc),
+                "local_reject": True,
+            }
 
         store_key = client_service.get_store_key_by_id(order.store_id) if order.store_id else None
         if not store_key:
@@ -1779,12 +1817,21 @@ class OrderService:
             logger.info("[OrderService] Return requested for order %s", order.order_id)
             return order
 
-        # --- QPMN return failed ---
+        # --- Return rejected / QPMN return failed ---
         error_detail = qpmn_result.get("error", "Unknown error")
         qpmn_status_code = qpmn_result.get("status_code")
+        if qpmn_result.get("local_reject"):
+            # OG's own validation refused the request (unknown SKU,
+            # quantity over the ordered amount, unmappable item ids) —
+            # nothing was sent to QPMN, so the wording must not suggest a
+            # "QPMN return API" failure.
+            summary = f"Return request rejected: {error_detail}."
+            log_action = "return_rejected"
+        else:
+            summary = f"QPMN return API failed (HTTP {qpmn_status_code}): {error_detail}."
+            log_action = "qpmn_return_failed"
         self.append_log(
-            order, "qpmn_return_failed",
-            f" (HTTP {qpmn_status_code}): {error_detail}.",
+            order, log_action, summary,
             extra={
                 "status_code": qpmn_status_code,
                 "error": error_detail,
@@ -1796,7 +1843,7 @@ class OrderService:
         session.refresh(order)
 
         raise QPMNReturnError(
-            f"QPMN return API failed (HTTP {qpmn_status_code}): {error_detail}.",
+            summary,
             status_code=qpmn_status_code,
             error=error_detail,
         )
