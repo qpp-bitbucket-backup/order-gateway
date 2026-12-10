@@ -134,10 +134,10 @@ def _resolve_parallel_card_addresses(session: Session, order: Order) -> Dict[str
     Parallel cards ship to the base card's address:
     1. reuse the base order's stored addresses when present (copied onto
        this order);
-    2. otherwise fetch from OMS with the base prefix — OMS only knows the
-       base orderNo, never the parallel card's full source order id.
+    2. otherwise fetch from OMS with the base card's bare OMS order number
+       (VFS prefix and parallel suffix stripped — see oms_order_no).
     """
-    from app.services.order import order_service, parse_parallel_card_id
+    from app.services.order import order_service, oms_order_no
 
     parent = order_service.find_parallel_card_parent(
         session, order.source_order_id, store_id=order.store_id
@@ -157,16 +157,15 @@ def _resolve_parallel_card_addresses(session: Session, order: Order) -> Dict[str
         if fetched["delivery"]:
             if not fetched["billing"]:
                 # Base stored delivery only — ask OMS for the missing billing
-                # with the base prefix (same orderNo a full fetch would use),
-                # otherwise the push payload falls back to billing == delivery.
-                parsed = parse_parallel_card_id(order.source_order_id)
-                prefix = parsed[0] if parsed else order.source_order_id
+                # with the bare OMS order number, otherwise the push payload
+                # falls back to billing == delivery.
+                oms_no = oms_order_no(order.source_order_id)
                 logger.info(
                     f"[Celery] Base-card {parent.source_order_id} has no billing "
                     f"address for parallel card {order.order_id}, fetching from "
-                    f"OMS with prefix {prefix}"
+                    f"OMS with orderNo {oms_no}"
                 )
-                oms_fetched = oms_service.fetch_order_addresses(prefix, session, store_id=order.store_id)
+                oms_fetched = oms_service.fetch_order_addresses(oms_no, session, store_id=order.store_id)
                 fetched["billing"] = oms_fetched.get("billing")
             logger.info(
                 f"[Celery] Reusing base-card {parent.source_order_id} addresses "
@@ -174,13 +173,12 @@ def _resolve_parallel_card_addresses(session: Session, order: Order) -> Dict[str
             )
             return _attach_addresses_to_order(session, order, fetched)
 
-    parsed = parse_parallel_card_id(order.source_order_id)
-    prefix = parsed[0] if parsed else order.source_order_id
+    oms_no = oms_order_no(order.source_order_id)
     logger.info(
         f"[Celery] No base-card addresses for parallel card {order.order_id}, "
-        f"fetching from OMS with prefix {prefix}"
+        f"fetching from OMS with orderNo {oms_no}"
     )
-    fetched = oms_service.fetch_order_addresses(prefix, session, store_id=order.store_id)
+    fetched = oms_service.fetch_order_addresses(oms_no, session, store_id=order.store_id)
     return _attach_addresses_to_order(session, order, fetched)
 
 
@@ -219,10 +217,15 @@ def publish_order(self, order_data: Dict[str, Any]) -> bool:
             # An OMS cancel request arrived before this order did (404 at the
             # time) — cancel it locally right away instead of publishing: the
             # order has not been pushed to QPMN yet, so no QPMN cancel API
-            # call is needed.
+            # call is needed. OMS submits its own bare order number, while
+            # the arriving order stores the VFS-prefixed id — match either.
+            from app.services.order import oms_order_no
             pending_cancel = session.exec(
                 select(OrderCancelRecord).where(
-                    OrderCancelRecord.source_order_id == order.source_order_id,
+                    OrderCancelRecord.source_order_id.in_([
+                        order.source_order_id,
+                        oms_order_no(order.source_order_id),
+                    ]),
                     OrderCancelRecord.status == OrderCancelRecordStatus.PENDING,
                 )
             ).first()
@@ -732,8 +735,11 @@ def validate_order(self, order_data: Dict[str, Any]) -> bool:
                 elif order.type == OrderType.PARALLEL_CARD:
                     addresses = _resolve_parallel_card_addresses(session, order)
                 else:
+                    # OMS knows the bare order number, never the VFS-prefixed
+                    # source_order_id (see oms_order_no).
+                    from app.services.order import oms_order_no
                     fetched = oms_service.fetch_order_addresses(
-                        order.source_order_id, session, store_id=order.store_id
+                        oms_order_no(order.source_order_id), session, store_id=order.store_id
                     )
                     addresses = _attach_addresses_to_order(session, order, fetched)
             except OMSRetryableError as oms_exc:
