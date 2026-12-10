@@ -582,6 +582,58 @@ class TestRejectionLogging:
                 x_oneflow_algorithm=SUPPORTED_ALGORITHM,
             ) == TOKEN
 
+    def test_declared_sha1_with_sha1_signature_accepted(self, caplog):
+        # Honest declaration: header says SHA1 and the signature really is
+        # HMAC-SHA1 — verifies directly (no 401 at the algorithm gate).
+        ts = _fresh_timestamp()
+        sha1_signature = generate_signature(
+            SECRET, "POST", "/api/order", ts, algorithm="sha1",
+        )
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=f"{TOKEN}:{sha1_signature}",
+                x_oneflow_date=ts,
+                x_oneflow_algorithm="SHA1",
+            ) == TOKEN
+        assert any(
+            "legacy HMAC-SHA1 (header declares SHA1)" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_declared_sha1_rejected_when_flag_off(self, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(settings, "ONEFLOW_ALLOW_SHA1_SIGNATURES", False)
+        ts = _fresh_timestamp()
+        sha1_signature = generate_signature(
+            SECRET, "POST", "/api/order", ts, algorithm="sha1",
+        )
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=_fake_request(), session=None,
+                    x_oneflow_authorization=f"{TOKEN}:{sha1_signature}",
+                    x_oneflow_date=ts,
+                    x_oneflow_algorithm="SHA1",
+                )
+        assert exc.value.status_code == 401
+        assert exc.value.headers["X-Error-Code"] == "UNSUPPORTED_ALGORITHM"
+
+    def test_declared_sha1_with_sha256_signature_rejected(self):
+        # Declared SHA1 but signed SHA256: no reverse fallback — the
+        # declaration must match the digest.
+        ts = _fresh_timestamp()
+        sha256_signature = generate_signature(SECRET, "POST", "/api/order", ts)
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=_fake_request(), session=None,
+                    x_oneflow_authorization=f"{TOKEN}:{sha256_signature}",
+                    x_oneflow_date=ts,
+                    x_oneflow_algorithm="SHA1",
+                )
+        assert exc.value.status_code == 403
+
     def test_logging_never_breaks_request_objects_without_headers(self, caplog):
         # The legacy test fake carries no headers attribute — the logging
         # helper must stay defensive and not turn a 403 into a 500.
