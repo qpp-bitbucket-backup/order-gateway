@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional
 import hashlib
 import hmac
+import logging
 
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
@@ -18,6 +19,8 @@ from sqlmodel import Session, select
 from app.core.database import get_session
 from app.core.rate_limit import enforce_client_rate_limit
 from app.models.client import Client
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_ALGORITHM = "SHA256"
 MAX_TIMESTAMP_AGE_SECONDS = 300
@@ -112,6 +115,44 @@ def _get_client_secret(session: Session, token: str) -> Optional[str]:
     return client.secret if client else None
 
 
+def _log_auth_rejection(
+    request: Request,
+    *,
+    reason: str,
+    token: str = "",
+    provided_signature: str = "",
+    date_header: str = "",
+    algorithm_header: str = "",
+    expected_signature: str = "",
+    client_label: str = "",
+) -> None:
+    """Log the full request context of a rejected OneFlow request (the 403
+    paths of verify_oneflow_auth) so VFS-side signing problems are
+    diagnosable from the gateway logs: method/URL, all request headers, the
+    parsed auth parts, the exact string-to-sign and both signatures (the
+    secret itself is never logged)."""
+    string_to_sign = (
+        build_string_to_sign(request.method, request.url.path, date_header)
+        if date_header else ""
+    )
+    logger.warning(
+        "[OneFlowAuth] 403 %s | method=%s url=%s client=%s token=%r "
+        "date=%r algorithm=%r provided_signature=%r string_to_sign=%r "
+        "expected_signature=%s headers=%s",
+        reason,
+        request.method,
+        str(request.url),
+        client_label or "-",
+        token,
+        date_header,
+        algorithm_header,
+        provided_signature,
+        string_to_sign,
+        expected_signature or "-",
+        dict(request.headers),
+    )
+
+
 def verify_oneflow_auth(
     request: Request,
     session: Session = Depends(get_session),
@@ -173,6 +214,14 @@ def verify_oneflow_auth(
 
     client = _get_client_by_token(session, token)
     if client is None:
+        _log_auth_rejection(
+            request,
+            reason="INVALID_TOKEN",
+            token=token,
+            provided_signature=provided_signature,
+            date_header=x_oneflow_date,
+            algorithm_header=x_oneflow_algorithm,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid token",
@@ -192,6 +241,16 @@ def verify_oneflow_auth(
         x_oneflow_date,
     )
     if not hmac.compare_digest(provided_signature, expected_signature):
+        _log_auth_rejection(
+            request,
+            reason="INVALID_SIGNATURE",
+            token=token,
+            provided_signature=provided_signature,
+            date_header=x_oneflow_date,
+            algorithm_header=x_oneflow_algorithm,
+            expected_signature=expected_signature,
+            client_label=f"{client.name} ({client.store_id})" if client.store_id else (client.name or "-"),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid signature",
@@ -226,6 +285,11 @@ def get_client_store_id(
     client = _get_client_by_token(session, token)
 
     if client is None:
+        logger.warning(
+            "[OneFlowAuth] 403 INVALID_TOKEN (get_client_store_id): token=%r "
+            "passed verification but has no active client row — deactivated "
+            "between lookups?", token,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid token",
