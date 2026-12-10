@@ -61,6 +61,13 @@ class Settings(BaseSettings):
     CLIENT_RATE_LIMIT_ENABLED: bool = True
     CLIENT_RATE_LIMIT_RPS: int = 20  # Default req/s when clients.rate_limit_rps is NULL (0 = unlimited per client)
 
+    # OneFlow auth legacy compatibility: also accept HMAC-SHA1 signatures
+    # (40 hex chars) after the declared-SHA256 HMAC fails — some VFS
+    # production clients still sign with SHA-1 while their header says
+    # SHA256. Each SHA-1 acceptance is logged (WARNING) so the usage is
+    # visible; turn this off once every client signs HMAC-SHA256.
+    ONEFLOW_ALLOW_SHA1_SIGNATURES: bool = True
+
     # Default Admin User (seeded on first startup)
     DEFAULT_ADMIN_USERNAME: str = "admin"
     DEFAULT_ADMIN_EMAIL: str = "admin@order-gateway.com"

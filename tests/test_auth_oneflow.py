@@ -147,6 +147,20 @@ class TestVerifyTimestamp:
     def test_invalid(self):
         assert _verify_timestamp("garbage") is False
 
+    def test_parse_js_toutcstring_exact_string(self):
+        # Direct parser pin: the exact Date.toUTCString() rendering must
+        # resolve to the corresponding UTC instant.
+        assert _parse_iso_timestamp("Thu, 10 Dec 2026 03:38:43 GMT") == datetime(
+            2026, 12, 10, 3, 38, 43, tzinfo=timezone.utc
+        )
+
+    def test_parse_js_tostring_exact_string(self):
+        # Direct parser pin: Date.toString() with the parenthetical name
+        # dropped and the +08:00 offset honored.
+        assert _parse_iso_timestamp(
+            "Thu Dec 10 2026 10:46:57 GMT+0800 (China Standard Time)"
+        ) == datetime(2026, 12, 10, 2, 46, 57, tzinfo=timezone(timedelta(hours=8)))
+
     def test_js_date_tostring_form_accepted(self):
         # Postman scripts that string-concatenate a raw Date sign AND send
         # Date.prototype.toString(): "Thu Dec 10 2026 10:46:57 GMT+0800
@@ -473,6 +487,96 @@ class TestRejectionLogging:
         # Expected signature for ops to diff against the provided one.
         expected = generate_signature(SECRET, "POST", "/api/order/validate", ts)
         assert expected in msg
+        # Digest-length diagnosis: 8 hex chars is not HMAC-SHA256.
+        assert "8 hex chars" in msg
+
+    def test_invalid_signature_sha1_length_hint(self, caplog):
+        # A 40-hex-char signature is an HMAC-SHA1 digest: when even the
+        # SHA-1 fallback does not match, the rejection says so.
+        ts = _fresh_timestamp()
+        fake_client = SimpleNamespace(
+            name="VFS Co", secret=SECRET, rate_limit_rps=None,
+            store_id="store-001",
+        )
+        sha1_len_sig = "a" * 40
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=fake_client):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=SimpleNamespace(
+                        method="POST", url=SimpleNamespace(path="/api/order/validate"),
+                        headers={"user-agent": "vfs"},
+                    ),
+                    session=None,
+                    x_oneflow_authorization=f"{TOKEN}:{sha1_len_sig}",
+                    x_oneflow_date=ts,
+                    x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+                )
+        assert exc.value.status_code == 403
+
+        msg = caplog.records[-1].getMessage()
+        assert "40 hex chars" in msg
+        assert "HMAC-SHA1 digest" in msg
+        assert "did not match the SHA-1 HMAC" in msg
+
+    def test_sha1_signature_accepted_as_legacy_fallback(self, caplog):
+        # VFS production clients signing with HMAC-SHA1 (40 hex chars)
+        # while the header declares SHA256: the same string-to-sign forms
+        # are retried with SHA-1 and accepted (flag on by default), with a
+        # WARNING so the legacy usage stays visible.
+        ts = _fresh_timestamp()
+        sha1_signature = generate_signature(
+            SECRET, "POST", "/api/order", ts, algorithm="sha1",
+        )
+        assert len(sha1_signature) == 40  # SHA-1 digest length
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=f"{TOKEN}:{sha1_signature}",
+                x_oneflow_date=ts,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
+        assert any(
+            "legacy HMAC-SHA1" in r.getMessage() for r in caplog.records
+        )
+
+    def test_sha1_signature_rejected_when_flag_off(self, monkeypatch, caplog):
+        from app.core.config import settings
+        monkeypatch.setattr(settings, "ONEFLOW_ALLOW_SHA1_SIGNATURES", False)
+        ts = _fresh_timestamp()
+        sha1_signature = generate_signature(
+            SECRET, "POST", "/api/order", ts, algorithm="sha1",
+        )
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=_fake_request(), session=None,
+                    x_oneflow_authorization=f"{TOKEN}:{sha1_signature}",
+                    x_oneflow_date=ts,
+                    x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+                )
+        assert exc.value.status_code == 403
+        assert "ONEFLOW_ALLOW_SHA1_SIGNATURES=false" in caplog.records[-1].getMessage()
+
+    def test_sha1_signature_form_mismatch_still_supported(self):
+        # The legacy SHA-1 fallback goes through the same timestamp-form
+        # candidates: sign the UTC form, send the local offset form.
+        now_utc = datetime.now(timezone.utc)
+        plus8 = timezone(timedelta(hours=8))
+        utc_form = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        local_form = (
+            now_utc.astimezone(plus8).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+            + "+08:00"
+        )
+        sha1_signature = generate_signature(
+            SECRET, "POST", "/api/order", utc_form, algorithm="sha1",
+        )
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=f"{TOKEN}:{sha1_signature}",
+                x_oneflow_date=local_form,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
 
     def test_logging_never_breaks_request_objects_without_headers(self, caplog):
         # The legacy test fake carries no headers attribute — the logging

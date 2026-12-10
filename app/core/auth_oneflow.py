@@ -17,6 +17,7 @@ from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
 from sqlmodel import Session, select
 
+from app.core.config import settings
 from app.core.database import get_session
 from app.core.rate_limit import enforce_client_rate_limit
 from app.models.client import Client
@@ -53,13 +54,19 @@ def build_string_to_sign(method: str, path: str, timestamp: str) -> str:
     return f"{method.upper()} {path} {timestamp}"
 
 
-def generate_signature(secret: str, method: str, path: str, timestamp: str) -> str:
-    """Generate HMAC-SHA256 signature for a request."""
+def generate_signature(
+    secret: str, method: str, path: str, timestamp: str, *, algorithm: str = "sha256",
+) -> str:
+    """Generate the HMAC signature for a request (hex digest).
+
+    *algorithm* selects the hash — "sha256" (the contract, 64 hex chars)
+    or "sha1" (legacy compatibility, 40 hex chars)."""
+    digest = hashlib.sha1 if algorithm == "sha1" else hashlib.sha256
     string_to_sign = build_string_to_sign(method, path, timestamp)
     return hmac.new(
         secret.encode("utf-8"),
         string_to_sign.encode("utf-8"),
-        hashlib.sha256,
+        digest,
     ).hexdigest()
 
 
@@ -228,6 +235,7 @@ def _log_auth_rejection(
     algorithm_header: str = "",
     expected_signatures: Optional[List[str]] = None,
     client: Optional[Client] = None,
+    hint: str = "",
 ) -> None:
     """Log the full request context of a rejected OneFlow request (the 403
     paths of verify_oneflow_auth) so VFS-side signing problems are
@@ -250,7 +258,7 @@ def _log_auth_rejection(
     logger.warning(
         "[OneFlowAuth] 403 %s | method=%s url=%s client=%s token=%r "
         "date=%r algorithm=%r provided_signature=%r string_to_sign=%r "
-        "expected_signatures=[%s] headers=%s",
+        "expected_signatures=[%s]%s headers=%s",
         reason,
         getattr(request, "method", "?"),
         str(url) if url is not None else "?",
@@ -261,6 +269,7 @@ def _log_auth_rejection(
         provided_signature,
         string_to_sign,
         expected or "-",
+        f" hint: {hint}" if hint else "",
         headers,
     )
 
@@ -350,10 +359,60 @@ def verify_oneflow_auth(
         generate_signature(client.secret, request.method, request.url.path, ts_form)
         for ts_form in _timestamp_signature_forms(x_oneflow_date)
     ]
-    if not any(
+    signature_verified = any(
         hmac.compare_digest(provided_signature, sig)
         for sig in expected_signatures
-    ):
+    )
+
+    # Legacy compatibility (ONEFLOW_ALLOW_SHA1_SIGNATURES, default on):
+    # some VFS production clients sign with HMAC-SHA1 (40 hex chars) while
+    # their x-oneflow-algorithm header still says SHA256 — after the
+    # declared-SHA256 HMAC fails, retry the same string-to-sign forms with
+    # SHA-1. Every acceptance is logged (WARNING) so the legacy usage stays
+    # visible until the client migrates to HMAC-SHA256.
+    sha1_accepted = False
+    if not signature_verified and settings.ONEFLOW_ALLOW_SHA1_SIGNATURES:
+        sha1_signatures = [
+            generate_signature(
+                client.secret, request.method, request.url.path, ts_form,
+                algorithm="sha1",
+            )
+            for ts_form in _timestamp_signature_forms(x_oneflow_date)
+        ]
+        sha1_accepted = any(
+            hmac.compare_digest(provided_signature, sig)
+            for sig in sha1_signatures
+        )
+        if sha1_accepted:
+            signature_verified = True
+            logger.warning(
+                "[OneFlowAuth] Order %s %s token=%r authenticated with legacy "
+                "HMAC-SHA1 (header declares SHA256) — ask the client to migrate "
+                "to HmacSHA256",
+                request.method, request.url.path, token,
+            )
+
+    if not signature_verified:
+        # Digest-length diagnosis: HMAC-SHA256 always yields 64 hex chars.
+        # A 40-char signature is an HMAC-SHA1 digest — the client signed
+        # with the wrong algorithm while the header still says SHA256.
+        signature_hint = ""
+        if len(provided_signature) != 64:
+            if len(provided_signature) == 40:
+                signature_hint = (
+                    "provided signature is 40 hex chars (HMAC-SHA1 digest)"
+                    + (
+                        " but did not match the SHA-1 HMAC either"
+                        if settings.ONEFLOW_ALLOW_SHA1_SIGNATURES
+                        else " and HMAC-SHA1 is not accepted "
+                             "(ONEFLOW_ALLOW_SHA1_SIGNATURES=false)"
+                    )
+                )
+            else:
+                signature_hint = (
+                    f"provided signature is {len(provided_signature)} hex chars "
+                    "(HMAC-SHA256 produces 64)"
+                )
         _log_auth_rejection(
             request,
             reason="INVALID_SIGNATURE",
@@ -363,6 +422,7 @@ def verify_oneflow_auth(
             algorithm_header=x_oneflow_algorithm,
             expected_signatures=expected_signatures,
             client=client,
+            hint=signature_hint,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
