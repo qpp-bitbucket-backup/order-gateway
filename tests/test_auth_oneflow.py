@@ -220,6 +220,55 @@ class TestVerifyOneflowAuth:
         with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
             assert self._call(headers) == TOKEN
 
+    def test_signature_matches_when_utc_and_local_forms_differ(self):
+        # VFS renders its +08:00 timestamps differently between signing
+        # and the header — same instant, different string — so the HMAC
+        # differs although the timestamp is fresh. Both directions must
+        # verify: signing the UTC "...Z" form while sending the "+08:00"
+        # offset form, and the reverse.
+        now_utc = datetime.now(timezone.utc)
+        plus8 = timezone(timedelta(hours=8))
+        utc_form = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        local_form = (
+            now_utc.astimezone(plus8).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+            + "+08:00"
+        )
+
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            # Signed the UTC form, sent the local offset form.
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=(
+                    f"{TOKEN}:{generate_signature(SECRET, 'POST', '/api/order', utc_form)}"
+                ),
+                x_oneflow_date=local_form,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
+            # Signed the local offset form, sent the UTC form.
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=(
+                    f"{TOKEN}:{generate_signature(SECRET, 'POST', '/api/order', local_form)}"
+                ),
+                x_oneflow_date=utc_form,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
+
+    def test_signature_matches_naive_form_without_z(self):
+        # A client signing the naive UTC wall clock (no offset marker)
+        # while sending the "...Z" header form of the same instant.
+        utc_form = _fresh_timestamp()
+        naive_form = utc_form[:-1]  # strip the trailing "Z"
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=(
+                    f"{TOKEN}:{generate_signature(SECRET, 'POST', '/api/order', naive_form)}"
+                ),
+                x_oneflow_date=utc_form,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
+
     def test_signature_is_path_sensitive(self):
         # A signature valid for /api/order must not verify for another path.
         ts = _fresh_timestamp()
@@ -308,3 +357,80 @@ class TestNoEnvironmentVariableFallback:
 
         assert _get_client_by_token(db_session, TOKEN) is None
         assert _get_client_secret(db_session, TOKEN) is None
+
+
+class TestRejectionLogging:
+    """403 rejections must log the full request context so VFS-side signing
+    problems are diagnosable from the gateway logs (method/URL, headers,
+    token, string-to-sign, both signatures — never the secret)."""
+
+    @staticmethod
+    def _request(path="/api/order/validate"):
+        return SimpleNamespace(
+            method="POST",
+            url=SimpleNamespace(path=path),
+            headers={"user-agent": "vfs/1.0", "host": "og.example"},
+        )
+
+    def test_invalid_token_logs_request_info(self, caplog):
+        headers = _valid_headers(ts=_fresh_timestamp())
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=None):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=self._request(),
+                    session=None,
+                    x_oneflow_authorization=headers["x_oneflow_authorization"],
+                    x_oneflow_date=headers["x_oneflow_date"],
+                    x_oneflow_algorithm=headers["x_oneflow_algorithm"],
+                )
+        assert exc.value.status_code == 403
+
+        msg = caplog.records[-1].getMessage()
+        assert "403 INVALID_TOKEN" in msg
+        assert "/api/order/validate" in msg
+        assert f"token={TOKEN!r}" in msg
+        assert "string_to_sign='POST /api/order/validate" in msg
+        assert "vfs/1.0" in msg
+        assert "expected_signatures=[-]" in msg  # no secret to compare against
+
+    def test_invalid_signature_logs_both_signatures(self, caplog):
+        ts = _fresh_timestamp()
+        fake_client = SimpleNamespace(
+            name="VFS Co", secret=SECRET, rate_limit_rps=None,
+            store_id="store-001",
+        )
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=fake_client):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=self._request(),
+                    session=None,
+                    x_oneflow_authorization=f"{TOKEN}:deadbeef",
+                    x_oneflow_date=ts,
+                    x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+                )
+        assert exc.value.status_code == 403
+
+        msg = caplog.records[-1].getMessage()
+        assert "403 INVALID_SIGNATURE" in msg
+        assert "VFS Co (store-001)" in msg
+        assert "deadbeef" in msg                          # provided signature
+        assert f"POST /api/order/validate {ts}" in msg    # string to sign
+        # Expected signature for ops to diff against the provided one.
+        expected = generate_signature(SECRET, "POST", "/api/order/validate", ts)
+        assert expected in msg
+
+    def test_logging_never_breaks_request_objects_without_headers(self, caplog):
+        # The legacy test fake carries no headers attribute — the logging
+        # helper must stay defensive and not turn a 403 into a 500.
+        headers = _valid_headers(ts=_fresh_timestamp())
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=None):
+            with pytest.raises(HTTPException) as exc:
+                verify_oneflow_auth(
+                    request=_fake_request(),
+                    session=None,
+                    x_oneflow_authorization=headers["x_oneflow_authorization"],
+                    x_oneflow_date=headers["x_oneflow_date"],
+                    x_oneflow_algorithm=headers["x_oneflow_algorithm"],
+                )
+        assert exc.value.status_code == 403
+        assert "403 INVALID_TOKEN" in caplog.records[-1].getMessage()

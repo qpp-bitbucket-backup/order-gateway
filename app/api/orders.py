@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query, status, Depends
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from sqlmodel import Session, select
 from typing import Any, Dict, Optional, List
@@ -76,14 +77,22 @@ router = APIRouter(
 )
 
 
-def _log_request(endpoint: str, request_body: dict):
-    """Log request body when DEBUG is enabled."""
+def _log_request(endpoint: str, request_body: dict, http_request: Optional[Request] = None):
+    """Log request body — and, when the FastAPI request is given, its
+    headers — when DEBUG is enabled (VFS-side signing diagnostics: the
+    x-oneflow-* headers land in the log too)."""
     if settings.DEBUG:
         logger.info(
             "[Orders] %s | Request: %s",
             endpoint,
             json.dumps(request_body, ensure_ascii=False, default=str),
         )
+        if http_request is not None:
+            logger.info(
+                "[Orders] %s | Request headers: %s",
+                endpoint,
+                dict(http_request.headers),
+            )
 
 
 def _log_response(endpoint: str, response: dict):
@@ -377,6 +386,7 @@ def _validation_failed(validations: List[Dict[str, str]]) -> JSONResponse:
 @router.post("/order/validate", response_model=OrderValidationResponse)
 def validate_order(
     request: OrderValidationRequest,
+    http_request: Request,
     session: Session = Depends(get_session),
     store_id: Optional[str] = Depends(get_client_store_id),
 ):
@@ -391,7 +401,7 @@ def validate_order(
 
     Returns validation result without persisting the order.
     """
-    _log_request("POST /order/validate", request.model_dump())
+    _log_request("POST /order/validate", request.model_dump(), http_request=http_request)
 
     # Release-platform routing (stage testing): sourceOrderId carrying the
     # configured marker validates against the simulated-production client's
@@ -614,6 +624,7 @@ def validate_order(
 )
 def submit_order(
     request: OrderSubmissionRequest,
+    http_request: Request,
     session: Session = Depends(get_session),
     store_id: Optional[str] = Depends(get_client_store_id),
 ):
@@ -669,7 +680,7 @@ def submit_order(
     cancelled. A missing previous version is rejected ("was not submitted"),
     and an active previous version is rejected ("still being processed").
     """
-    _log_request(_POST_ORDER_ENDPOINT, request.model_dump())
+    _log_request(_POST_ORDER_ENDPOINT, request.model_dump(), http_request=http_request)
     # Release-platform routing (stage testing): sourceOrderId carrying the
     # configured marker is created under the simulated-production client —
     # uploads, SKU matching, push and all follow-up QPMN calls then run
