@@ -153,6 +153,12 @@ async def siteflow_shaped_exception_handler(request: Request, exc: HTTPException
             body = (await request.body()).decode("utf-8", errors="replace")
         except Exception:
             body = "<unreadable>"
+        try:
+            # Normalize JSON payloads into minified form; non-JSON bodies
+            # (or decode failures) keep their raw form.
+            body = json.dumps(json.loads(body), ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
         logger.info(
             "[Auth] %s %s rejected (X-Error-Code=%s, HTTP %s) | Request body: %s",
             request.method,
