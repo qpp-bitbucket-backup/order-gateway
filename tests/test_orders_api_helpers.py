@@ -1,7 +1,15 @@
 """Unit tests for pure helper functions in app/api/orders.py."""
 import logging
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
+
+from app.core.database import get_session
+from app.main import app
 from app.api.orders import (
     _EXTERNAL_STATUS_MAP,
     _enrich_order_data_with_status,
@@ -108,6 +116,61 @@ class TestLogRequestHeaders:
         _log_request("POST /order", {"a": 1}, http_request=fake_http)
 
         assert caplog.records == []
+
+
+class TestAuthFailureBodyLogging:
+    """Auth rejections (the X-Error-Code-tagged HTTPExceptions the
+    OneFlow/OMS auth raises) abort BEFORE the endpoint's _log_request
+    runs — the global HTTPException handler records the raw request body
+    in DEBUG so the full request is on record for validate/create too."""
+
+    @pytest.fixture(name="client")
+    def client_fixture(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            app.dependency_overrides[get_session] = lambda: session
+            with patch("app.main.create_db_and_tables", lambda: None), TestClient(app) as client:
+                yield client
+            app.dependency_overrides.clear()
+
+    def test_auth_rejection_logs_request_body(self, client, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr("app.main.settings.DEBUG", True)
+
+        # No auth headers -> OneFlow 401 MISSING_AUTHORIZATION, raised in
+        # the dependency before the validate handler (and its
+        # _log_request) ever runs.
+        resp = client.post(
+            "/api/order/validate",
+            json={"orderData": {"sourceOrderId": "X-1", "items": [{"sku": "S"}]}},
+        )
+        assert resp.status_code == 401
+        assert resp.headers["X-Error-Code"] == "MISSING_AUTHORIZATION"
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "rejected (X-Error-Code=MISSING_AUTHORIZATION, HTTP 401)" in m
+            and "X-1" in m
+            for m in messages
+        )
+
+    def test_auth_rejection_body_not_logged_when_debug_off(self, client, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr("app.main.settings.DEBUG", False)
+
+        resp = client.post(
+            "/api/order/validate",
+            json={"orderData": {"sourceOrderId": "X-1", "items": [{"sku": "S"}]}},
+        )
+        assert resp.status_code == 401
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any("Request body:" in m for m in messages)
 
 
 class TestWithParallelCardBarcodes:

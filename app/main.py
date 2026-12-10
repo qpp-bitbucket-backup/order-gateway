@@ -30,6 +30,8 @@ logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 logging.getLogger("sqlalchemy.engine.Engine").setLevel(logging.WARNING)
 logging.getLogger("sqlalchemy.pool").setLevel(logging.WARNING)
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -140,7 +142,25 @@ async def siteflow_shaped_exception_handler(request: Request, exc: HTTPException
     """FastAPI wraps ``HTTPException.detail`` under a ``"detail"`` key by
     default. When ``detail`` is already a SiteFlow-shaped error dict (see
     ``_siteflow_error()`` in app/api/orders.py — ``{"success": ..., "error": {...}}``),
-    return it as-is instead of double-wrapping it."""
+    return it as-is instead of double-wrapping it.
+
+    DEBUG: client-auth rejections (the ``X-Error-Code``-tagged
+    HTTPExceptions the OneFlow/OMS signed-header auth raises) abort BEFORE
+    the endpoint's own request logging runs — record the raw request body
+    here so the full request is on record for those too."""
+    if settings.DEBUG and (exc.headers or {}).get("X-Error-Code"):
+        try:
+            body = (await request.body()).decode("utf-8", errors="replace")
+        except Exception:
+            body = "<unreadable>"
+        logger.info(
+            "[Auth] %s %s rejected (X-Error-Code=%s, HTTP %s) | Request body: %s",
+            request.method,
+            request.url.path,
+            exc.headers.get("X-Error-Code"),
+            exc.status_code,
+            body,
+        )
     if isinstance(exc.detail, dict) and "success" in exc.detail:
         return JSONResponse(status_code=exc.status_code, content=exc.detail, headers=exc.headers)
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
