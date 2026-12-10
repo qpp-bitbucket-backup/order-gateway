@@ -121,11 +121,28 @@ def _find_active_orders_by_source_order_id(
     """All live orders carrying *source_order_id*: soft-deleted rows hidden
     and cancelled orders excluded, so a redelivered id (cancelled
     predecessor + live successor) resolves to the successor instead of
-    turning the request ambiguous (409)."""
-    return list(
+    turning the request ambiguous (409).
+
+    OMS submits its own bare order number, while orders are stored with
+    the VFS store prefix ("CN-db98038c-UAT...") — an exact miss falls back
+    to the prefix-insensitive suffix match ("-<bare order number>")."""
+    orders = list(
         session.exec(
             select(Order).where(
                 Order.source_order_id == source_order_id,
+                Order.is_active.is_(True),
+                Order.status != OrderStatus.CANCELLED,
+            )
+        ).all()
+    )
+    if orders:
+        return orders
+    return list(
+        session.exec(
+            select(Order).where(
+                Order.source_order_id.endswith(
+                    f"-{source_order_id}", autoescape=True,
+                ),
                 Order.is_active.is_(True),
                 Order.status != OrderStatus.CANCELLED,
             )

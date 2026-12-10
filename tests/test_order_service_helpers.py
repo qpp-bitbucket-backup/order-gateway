@@ -17,9 +17,35 @@ from app.services.order import (
     OrderNotCancellableError,
     QPMNReturnError,
     _build_qpmn_return_payload,
+    oms_order_no,
     order_service,
     parse_parallel_card_id,
 )
+
+
+class TestOmsOrderNo:
+    """The OMS-facing order number: strip the VFS store prefix (everything
+    through the LAST hyphen) and any parallel-card suffix — OMS only knows
+    the bare, hyphen-free order number."""
+
+    def test_strips_vfs_prefix(self):
+        assert oms_order_no("CN-db98038c-UAT202612011140210001") == "UAT202612011140210001"
+
+    def test_strips_prefix_and_parallel_suffix(self):
+        assert oms_order_no("CN-db98038c-UAT202612011140210001-1_S1305593") == "UAT202612011140210001"
+
+    def test_strips_through_last_hyphen_regardless_of_shape(self):
+        # The confirmed rule is "strip through the LAST hyphen, always" —
+        # multi-segment ids reduce to their final segment.
+        assert oms_order_no("TEST-STAGE-AL-261103-091955") == "091955"
+        assert oms_order_no("IVAN-TEST-0004_1_S10098923") == "0004"
+
+    def test_hyphen_free_id_passes_through(self):
+        assert oms_order_no("UAT202612011126220001") == "UAT202612011126220001"
+
+    def test_none_and_empty_are_tolerated(self):
+        assert oms_order_no(None) == ""
+        assert oms_order_no("") == ""
 
 
 class TestParseParallelCardId:

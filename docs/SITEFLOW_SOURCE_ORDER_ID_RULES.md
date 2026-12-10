@@ -111,6 +111,19 @@ VFS 提交 orderData.sourceOrderId
 
 **例外路徑 — 內容更新重建**（`PUT /api/order/{order_id}`，[`app/api/orders.py:1296-1354`](../app/api/orders.py)）：原訂單取消後以新內容重建，`source_order_id` 與 `version`（+1）沿用原單；但重建單的 `order_data["sourceOrderId"]` 被顯式設定為**存儲後的主單號**（`old_source_order_id`，無尾碼），不是原始 VFS 提交 id。
 
+### 3.1 VFS 店鋪前綴與 OMS 單號（`oms_order_no()`，[`app/services/order.py`](../app/services/order.py)）
+
+VFS 提交的 sourceOrderId 帶有**店鋪前綴**：`{前綴}-{OMS 單號}`（如 `CN-db98038c-UAT202612011140210001`）。入庫（`Order.source_order_id`）連前綴一起存儲——提交側所有鍵（重複檢測、平行卡 parent 查找）用完整 id；但 **OMS 只認自己的裸單號**（不含連字號），因此 OG → OMS 的所有出站呼叫（API-001 地址抓取、API-002 狀態推送）經 `oms_order_no()` 換算：
+
+| 輸入（存儲 id） | OMS orderNo | 說明 |
+|------|------|------|
+| `CN-db98038c-UAT202612011140210001` | `UAT202612011140210001` | 剝到**最後一個連字號**之後（前綴可含多段） |
+| `CN-db98038c-UAT202612011140210001-1_S1305593` | `UAT202612011140210001` | 平行卡先取 base，再剝前綴 |
+| `UAT202612011126220001` | `UAT202612011126220001` | 無連字號直通 |
+| `TEST-STAGE-AL-261103-091955` | `091955` | 規則一律適用（多段 id 取最後一段） |
+
+**入站方向**：OMS 回呼 OG（`POST /api/oms/order/{source_order_id}/cancel`、`/return`）只帶**裸單號**——`_find_active_orders_by_source_order_id()`（[`app/api/oms.py`](../app/api/oms.py)）先精確匹配，未命中則回退為後綴匹配（`-{裸單號}` 結尾），跨前綴找到存儲訂單；pending cancel 的消費同樣雙形式匹配。
+
 ---
 
 ## 4. 驗證端點（`POST /api/order/validate`）
