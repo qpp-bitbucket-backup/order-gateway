@@ -89,23 +89,20 @@ def build_auth_headers(
     }
 
 
-# JavaScript Date string forms (parsed explicitly — datetime.strptime's
-# %a/%b are locale-dependent, e.g. English weekday names fail under a
-# Chinese Windows locale). Date.prototype.toString():
-#   "Thu Dec 10 2026 10:46:57 GMT+0800 (China Standard Time)"
-# Date.prototype.toUTCString():
-#   "Thu, 10 Dec 2026 02:46:57 GMT"
+# JavaScript Date string forms, parsed with ONE month-first regex after a
+# token reorder: Date.prototype.toUTCString() is DAY-first
+# ("Thu, 10 Dec 2026 02:46:57 GMT") while Date.prototype.toString() is
+# month-first ("Thu Dec 10 2026 10:46:57 GMT+0800 (China Standard Time)")
+# — the day-first form's two tokens are swapped before matching. The
+# weekday token and the locale-dependent parenthetical timezone name are
+# ignored; the optional ", " and GMT±HHMM offset tell the forms apart.
 _JS_MONTHS = {
     "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
     "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 }
-_JS_DATE_TOSTRING_RE = re.compile(
-    r"^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
-    r"(\d{1,2}):(\d{2}):(\d{2})\s+GMT([+-])(\d{1,2})(\d{2})$"
-)
-_JS_DATE_TOUTCSTRING_RE = re.compile(
-    r"^[A-Za-z]{3},\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
-    r"(\d{1,2}):(\d{2}):(\d{2})\s+GMT$"
+_JS_DATE_RE = re.compile(
+    r"^[A-Za-z]{3},?\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
+    r"(\d{1,2}):(\d{2}):(\d{2})\s+GMT(?:([+-])(\d{1,2})(\d{2}))?$"
 )
 
 
@@ -129,34 +126,31 @@ def _parse_iso_timestamp(timestamp: str) -> Optional[datetime]:
         pass
     # JS forms: strip the parenthetical timezone name ("(China Standard
     # Time)" / "(中国标准时间)" / "(Coordinated Universal Time)" — locale
-    # dependent), parse everything before it.
+    # dependent), then reorder toUTCString's day-first tokens
+    # ("Thu, 10 Dec") into toString's month-first order ("Thu Dec 10")
+    # so the single month-first regex below covers both.
     js_form = raw.split("(", 1)[0].strip()
-    match = _JS_DATE_TOSTRING_RE.match(js_form)
+    tokens = js_form.split()
+    if len(tokens) >= 3 and tokens[1].rstrip(",").isdigit():
+        tokens[1], tokens[2] = tokens[2], tokens[1]
+        js_form = " ".join(tokens)
+    match = _JS_DATE_RE.match(js_form)
     if match:
         mon, day, year, hh, mi, ss, sign, off_h, off_m = match.groups()
         month = _JS_MONTHS.get(mon.capitalize())
         if month is None:
             return None
-        offset = timedelta(hours=int(off_h), minutes=int(off_m))
-        if sign == "-":
-            offset = -offset
+        if sign is not None:
+            offset = timedelta(hours=int(off_h), minutes=int(off_m))
+            if sign == "-":
+                offset = -offset
+            tz = timezone(offset)
+        else:
+            tz = timezone.utc  # toUTCString: GMT wall clock is UTC
         try:
             return datetime(
                 int(year), month, int(day), int(hh), int(mi), int(ss),
-                tzinfo=timezone(offset),
-            )
-        except ValueError:
-            return None
-    match = _JS_DATE_TOUTCSTRING_RE.match(js_form)
-    if match:
-        mon, day, year, hh, mi, ss = match.groups()
-        month = _JS_MONTHS.get(mon.capitalize())
-        if month is None:
-            return None
-        try:
-            return datetime(
-                int(year), month, int(day), int(hh), int(mi), int(ss),
-                tzinfo=timezone.utc,
+                tzinfo=tz,
             )
         except ValueError:
             return None

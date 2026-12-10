@@ -156,10 +156,14 @@ class TestVerifyTimestamp:
 
     def test_parse_js_tostring_exact_string(self):
         # Direct parser pin: Date.toString() with the parenthetical name
-        # dropped and the +08:00 offset honored.
-        assert _parse_iso_timestamp(
+        # dropped. The wall clock (10:46:57) is rendered in the +08:00
+        # offset it declares — the same instant as 02:46:57 UTC.
+        parsed = _parse_iso_timestamp(
             "Thu Dec 10 2026 10:46:57 GMT+0800 (China Standard Time)"
-        ) == datetime(2026, 12, 10, 2, 46, 57, tzinfo=timezone(timedelta(hours=8)))
+        )
+        assert parsed == datetime(
+            2026, 12, 10, 2, 46, 57, tzinfo=timezone.utc
+        )
 
     def test_js_date_tostring_form_accepted(self):
         # Postman scripts that string-concatenate a raw Date sign AND send
