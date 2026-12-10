@@ -1,7 +1,11 @@
 """Unit tests for pure helper functions in app/api/orders.py."""
+import logging
+from types import SimpleNamespace
+
 from app.api.orders import (
     _EXTERNAL_STATUS_MAP,
     _enrich_order_data_with_status,
+    _log_request,
     _mask_email,
     _mask_pii,
     _mask_postcode,
@@ -60,6 +64,50 @@ class TestEnrichOrderDataWithStatus:
         original = {"items": [1, 2]}
         _enrich_order_data_with_status(original, OrderStatus.RECEIVED)
         assert original == {"items": [1, 2]}
+
+
+class TestLogRequestHeaders:
+    """DEBUG request logging: order create/validate pass the FastAPI
+    request so the x-oneflow-* headers land in the log too. INFO-level
+    logging, so caplog must be raised from the default WARNING."""
+
+    def test_headers_logged_when_request_given(self, monkeypatch, caplog):
+        from app.api import orders as orders_api
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr(orders_api.settings, "DEBUG", True)
+        fake_http = SimpleNamespace(headers={
+            "x-oneflow-authorization": "tok:sig",
+            "x-oneflow-date": "2026-12-10T09:30:00.000Z",
+            "user-agent": "vfs/1.0",
+        })
+
+        _log_request("POST /order/validate", {"a": 1}, http_request=fake_http)
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("POST /order/validate | Request headers:" in m for m in messages)
+        assert any("x-oneflow-authorization" in m for m in messages)
+        assert any("vfs/1.0" in m for m in messages)
+
+    def test_no_header_line_without_request_object(self, monkeypatch, caplog):
+        from app.api import orders as orders_api
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr(orders_api.settings, "DEBUG", True)
+
+        _log_request("POST /order", {"a": 1})
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("POST /order | Request:" in m for m in messages)
+        assert not any("Request headers:" in m for m in messages)
+
+    def test_nothing_logged_when_debug_off(self, monkeypatch, caplog):
+        from app.api import orders as orders_api
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr(orders_api.settings, "DEBUG", False)
+        fake_http = SimpleNamespace(headers={"x-oneflow-date": "..."})
+
+        _log_request("POST /order", {"a": 1}, http_request=fake_http)
+
+        assert caplog.records == []
 
 
 class TestWithParallelCardBarcodes:
