@@ -6,10 +6,11 @@ Validates requests using signed headers:
 - x-oneflow-date: ISO 8601 timestamp used in signing
 - x-oneflow-algorithm: SHA256
 """
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
 import hashlib
 import hmac
+import logging
 
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
@@ -18,6 +19,8 @@ from sqlmodel import Session, select
 from app.core.database import get_session
 from app.core.rate_limit import enforce_client_rate_limit
 from app.models.client import Client
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_ALGORITHM = "SHA256"
 MAX_TIMESTAMP_AGE_SECONDS = 300
@@ -98,6 +101,42 @@ def _verify_timestamp(timestamp: str, max_age: int = MAX_TIMESTAMP_AGE_SECONDS) 
     return abs((current_time - request_time).total_seconds()) <= max_age
 
 
+# Clients are expected to sign the SAME string they send in x-oneflow-date
+# (the contract). VFS however renders its +08:00 local timestamps
+# differently between signing and the header — e.g. it signs the
+# UTC-normalized "...Z" form while sending the "+08:00" offset form of the
+# same instant, or vice versa — so the signature mismatches although the
+# instant is identical. Verification therefore accepts the canonical
+# renderings of the SAME parsed instant (see _timestamp_signature_forms);
+# freshness still bounds the instant itself (+-MAX_TIMESTAMP_AGE_SECONDS),
+# so replay protection is unchanged.
+_FALLBACK_SIGN_TZ = timezone(timedelta(hours=8))
+
+
+def _timestamp_signature_forms(date_header: str) -> List[str]:
+    """Candidate timestamp strings for the string-to-sign: the verbatim
+    header value (the contract) plus canonical renderings of the SAME
+    parsed instant — UTC millisecond form with and without "Z", the
+    fallback (+08:00) wall-clock form with and without offset. Dedup'd; an
+    unparseable header yields just the verbatim form (freshness rejects it
+    anyway)."""
+    forms = [date_header]
+    instant = _parse_iso_timestamp(date_header)
+    if instant is not None:
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        utc_ms = instant.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+        local_ms = instant.astimezone(_FALLBACK_SIGN_TZ).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+        for base in (utc_ms, local_ms):
+            for suffix in ("Z", ""):
+                if base + suffix not in forms:
+                    forms.append(base + suffix)
+        offset_form = f"{local_ms}+08:00"
+        if offset_form not in forms:
+            forms.append(offset_form)
+    return forms
+
+
 def _get_client_by_token(session: Session, token: str) -> Optional[Client]:
     """Look up an active client by token (credentials live only in the
     clients table — there is no environment-variable fallback)."""
@@ -110,6 +149,53 @@ def _get_client_secret(session: Session, token: str) -> Optional[str]:
     """Look up an active client's secret by token."""
     client = _get_client_by_token(session, token)
     return client.secret if client else None
+
+
+def _log_auth_rejection(
+    request: Request,
+    *,
+    reason: str,
+    token: str = "",
+    provided_signature: str = "",
+    date_header: str = "",
+    algorithm_header: str = "",
+    expected_signatures: Optional[List[str]] = None,
+    client: Optional[Client] = None,
+) -> None:
+    """Log the full request context of a rejected OneFlow request (the 403
+    paths of verify_oneflow_auth) so VFS-side signing problems are
+    diagnosable from the gateway logs: method/URL, all request headers, the
+    parsed auth parts, the exact string-to-sign and both signatures (the
+    secret itself is never logged). Defensive by design — logging must
+    never break the auth path."""
+    url = getattr(request, "url", None)
+    headers = dict(getattr(request, "headers", None) or {})
+    string_to_sign = (
+        build_string_to_sign(request.method, url.path, date_header)
+        if date_header else ""
+    )
+    client_label = "-"
+    if client is not None:
+        name = getattr(client, "name", None) or "-"
+        store_id = getattr(client, "store_id", None)
+        client_label = f"{name} ({store_id})" if store_id else str(name)
+    expected = ", ".join(expected_signatures) if expected_signatures else ""
+    logger.warning(
+        "[OneFlowAuth] 403 %s | method=%s url=%s client=%s token=%r "
+        "date=%r algorithm=%r provided_signature=%r string_to_sign=%r "
+        "expected_signatures=[%s] headers=%s",
+        reason,
+        getattr(request, "method", "?"),
+        str(url) if url is not None else "?",
+        client_label,
+        token,
+        date_header,
+        algorithm_header,
+        provided_signature,
+        string_to_sign,
+        expected or "-",
+        headers,
+    )
 
 
 def verify_oneflow_auth(
@@ -173,6 +259,14 @@ def verify_oneflow_auth(
 
     client = _get_client_by_token(session, token)
     if client is None:
+        _log_auth_rejection(
+            request,
+            reason="INVALID_TOKEN",
+            token=token,
+            provided_signature=provided_signature,
+            date_header=x_oneflow_date,
+            algorithm_header=x_oneflow_algorithm,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid token",
@@ -185,13 +279,24 @@ def verify_oneflow_auth(
             detail="Request timestamp is invalid or expired",
             headers={"X-Error-Code": "EXPIRED_TIMESTAMP"},
         )
-    expected_signature = generate_signature(
-        client.secret,
-        request.method,
-        request.url.path,
-        x_oneflow_date,
-    )
-    if not hmac.compare_digest(provided_signature, expected_signature):
+    expected_signatures = [
+        generate_signature(client.secret, request.method, request.url.path, ts_form)
+        for ts_form in _timestamp_signature_forms(x_oneflow_date)
+    ]
+    if not any(
+        hmac.compare_digest(provided_signature, sig)
+        for sig in expected_signatures
+    ):
+        _log_auth_rejection(
+            request,
+            reason="INVALID_SIGNATURE",
+            token=token,
+            provided_signature=provided_signature,
+            date_header=x_oneflow_date,
+            algorithm_header=x_oneflow_algorithm,
+            expected_signatures=expected_signatures,
+            client=client,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid signature",
@@ -226,6 +331,11 @@ def get_client_store_id(
     client = _get_client_by_token(session, token)
 
     if client is None:
+        logger.warning(
+            "[OneFlowAuth] 403 INVALID_TOKEN (get_client_store_id): token=%r "
+            "passed verification but has no active client row — deactivated "
+            "between lookups?", token,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid token",
