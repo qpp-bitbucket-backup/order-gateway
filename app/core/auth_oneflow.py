@@ -44,7 +44,10 @@ oneflow_date_header = APIKeyHeader(
 oneflow_algorithm_header = APIKeyHeader(
     name="x-oneflow-algorithm",
     scheme_name="OneFlowAlgorithm",
-    description="Signing algorithm. Must be SHA256.",
+    description=(
+        "Signing algorithm. SHA256 (the contract), or SHA1 — legacy, "
+        "accepted only while ONEFLOW_ALLOW_SHA1_SIGNATURES is enabled."
+    ),
     auto_error=False,
 )
 
@@ -305,10 +308,16 @@ def verify_oneflow_auth(
             headers={"X-Error-Code": "MISSING_ALGORITHM"},
         )
 
-    if x_oneflow_algorithm.upper() != SUPPORTED_ALGORITHM:
+    allowed_algorithms = {"SHA256"}
+    if settings.ONEFLOW_ALLOW_SHA1_SIGNATURES:
+        allowed_algorithms.add("SHA1")
+    if x_oneflow_algorithm.upper() not in allowed_algorithms:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Unsupported algorithm. Expected {SUPPORTED_ALGORITHM}",
+            detail=(
+                f"Unsupported algorithm. Expected one of "
+                f"{', '.join(sorted(allowed_algorithms))}"
+            ),
             headers={"X-Error-Code": "UNSUPPORTED_ALGORITHM"},
         )
 
@@ -349,23 +358,32 @@ def verify_oneflow_auth(
             detail="Request timestamp is invalid or expired",
             headers={"X-Error-Code": "EXPIRED_TIMESTAMP"},
         )
+    # Signature verification honors the DECLARED algorithm first: a SHA1
+    # header verifies directly against HMAC-SHA1. A SHA256 declaration
+    # that fails falls back to HMAC-SHA1 (ONEFLOW_ALLOW_SHA1_SIGNATURES,
+    # default on) — some VFS production clients sign with SHA-1 (40 hex
+    # chars) while their header still says SHA256. Every SHA-1 acceptance
+    # is logged (WARNING) so the legacy usage stays visible until the
+    # client migrates to HMAC-SHA256.
+    primary_algorithm = "sha1" if x_oneflow_algorithm.upper() == "SHA1" else "sha256"
     expected_signatures = [
-        generate_signature(client.secret, request.method, request.url.path, ts_form)
+        generate_signature(
+            client.secret, request.method, request.url.path, ts_form,
+            algorithm=primary_algorithm,
+        )
         for ts_form in _timestamp_signature_forms(x_oneflow_date)
     ]
     signature_verified = any(
         hmac.compare_digest(provided_signature, sig)
         for sig in expected_signatures
     )
+    sha1_used = primary_algorithm == "sha1" and signature_verified
 
-    # Legacy compatibility (ONEFLOW_ALLOW_SHA1_SIGNATURES, default on):
-    # some VFS production clients sign with HMAC-SHA1 (40 hex chars) while
-    # their x-oneflow-algorithm header still says SHA256 — after the
-    # declared-SHA256 HMAC fails, retry the same string-to-sign forms with
-    # SHA-1. Every acceptance is logged (WARNING) so the legacy usage stays
-    # visible until the client migrates to HMAC-SHA256.
-    sha1_accepted = False
-    if not signature_verified and settings.ONEFLOW_ALLOW_SHA1_SIGNATURES:
+    if (
+        not signature_verified
+        and primary_algorithm == "sha256"
+        and settings.ONEFLOW_ALLOW_SHA1_SIGNATURES
+    ):
         sha1_signatures = [
             generate_signature(
                 client.secret, request.method, request.url.path, ts_form,
@@ -373,18 +391,20 @@ def verify_oneflow_auth(
             )
             for ts_form in _timestamp_signature_forms(x_oneflow_date)
         ]
-        sha1_accepted = any(
+        if any(
             hmac.compare_digest(provided_signature, sig)
             for sig in sha1_signatures
-        )
-        if sha1_accepted:
+        ):
             signature_verified = True
-            logger.warning(
-                "[OneFlowAuth] Order %s %s token=%r authenticated with legacy "
-                "HMAC-SHA1 (header declares SHA256) — ask the client to migrate "
-                "to HmacSHA256",
-                request.method, request.url.path, token,
-            )
+            sha1_used = True
+
+    if sha1_used:
+        logger.warning(
+            "[OneFlowAuth] Order %s %s token=%r authenticated with legacy "
+            "HMAC-SHA1 (header declares %s) — ask the client to migrate "
+            "to HmacSHA256",
+            request.method, request.url.path, token, x_oneflow_algorithm,
+        )
 
     if not signature_verified:
         # Digest-length diagnosis: HMAC-SHA256 always yields 64 hex chars.
