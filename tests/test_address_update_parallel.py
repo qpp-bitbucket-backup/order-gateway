@@ -72,8 +72,9 @@ def client_session_fixture():
 
 _PARALLEL_SKU = "TOPPS-63-5X88-9-45-PARALLEL"
 _BASE_SKU = "TOPPS-63-5X88-9-45-SLIDE"
-_PARALLEL_ID = "TEST-STAGE-AL-2611-1_S10098923"
-_BASE_ID = "TEST-STAGE-AL-2611"
+_PARALLEL_ID = "CN-db98038c-UAT202612011140210001-1_S1305593"
+_BASE_ID = "CN-db98038c-UAT202612011140210001"
+_OMS_ORDER_NO = "UAT202612011140210001"
 
 
 def _make_order(
@@ -122,15 +123,49 @@ class TestSyncOrderAddressFetchKey:
             order_service.sync_order_address(session, order)
         return captured["order_no"]
 
-    def test_parallel_card_queries_oms_with_base_prefix(self, svc_env):
-        # OMS API-001 only knows the base orderNo — querying with the
-        # parallel card's full suffixed id 404s (1004) there.
+    def test_parallel_card_queries_oms_with_bare_base_order_no(self, svc_env):
+        # OMS API-001 only knows the bare OMS order number: the VFS store
+        # prefix ("CN-db98038c-") AND the parallel-card suffix are stripped
+        # (oms_order_no); querying with either the suffixed or prefixed id
+        # 404s (1004) in real OMS.
         order = _make_order(svc_env, source_order_id=_PARALLEL_ID, order_type=OrderType.PARALLEL_CARD)
-        assert self._run(svc_env, order) == _BASE_ID
+        assert self._run(svc_env, order) == _OMS_ORDER_NO
 
-    def test_regular_order_queries_oms_with_own_source_order_id(self, svc_env):
+    def test_prefixed_order_queries_oms_with_bare_order_no(self, svc_env):
         order = _make_order(svc_env, source_order_id=_BASE_ID, order_type=OrderType.BASE_CARD)
-        assert self._run(svc_env, order) == _BASE_ID
+        assert self._run(svc_env, order) == _OMS_ORDER_NO
+
+    def test_hyphen_free_order_no_passes_through(self, svc_env):
+        order = _make_order(svc_env, source_order_id=_OMS_ORDER_NO, order_type=OrderType.BASE_CARD)
+        assert self._run(svc_env, order) == _OMS_ORDER_NO
+
+
+class TestOmsInboundLookup:
+    """OMS cancel/return submit their own bare order number; orders store
+    the VFS-prefixed id — the exact-match lookup falls back to the
+    prefix-insensitive suffix match."""
+
+    def test_bare_oms_number_matches_prefixed_stored_order(self, svc_env):
+        from app.api.oms import _find_active_orders_by_source_order_id
+        session = svc_env
+        order = _make_order(session, source_order_id=_BASE_ID, order_type=OrderType.BASE_CARD)
+
+        found = _find_active_orders_by_source_order_id(session, _OMS_ORDER_NO)
+        assert [o.order_id for o in found] == [order.order_id]
+
+    def test_full_prefixed_id_exact_match_still_wins(self, svc_env):
+        from app.api.oms import _find_active_orders_by_source_order_id
+        session = svc_env
+        order = _make_order(session, source_order_id=_BASE_ID, order_type=OrderType.BASE_CARD)
+
+        found = _find_active_orders_by_source_order_id(session, _BASE_ID)
+        assert [o.order_id for o in found] == [order.order_id]
+
+    def test_unknown_order_number_returns_empty(self, svc_env):
+        from app.api.oms import _find_active_orders_by_source_order_id
+        _make_order(svc_env, source_order_id=_BASE_ID, order_type=OrderType.BASE_CARD)
+
+        assert _find_active_orders_by_source_order_id(svc_env, "UAT999999999999999999") == []
 
 
 # ---------------------------------------------------------------------------

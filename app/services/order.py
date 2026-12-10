@@ -396,6 +396,26 @@ def parse_parallel_card_id(source_order_id: str) -> Optional[Tuple[str, str, str
     return match.group(1), match.group(2), match.group(3)
 
 
+def oms_order_no(source_order_id: Optional[str]) -> str:
+    """The OMS-facing order number for a stored *source_order_id*.
+
+    VFS submits sourceOrderIds carrying a store prefix (e.g.
+    "CN-db98038c-UAT202612011140210001"); the gateway stores them as-is —
+    submission-side keying (duplicate checks, parallel-card parents) uses
+    the full id. OMS only knows the bare order number, which never
+    contains a hyphen, so everything through the LAST hyphen is the
+    prefix and is stripped. A parallel-card id is reduced to its base
+    first (the whole family shares the base card's OMS order); a
+    hyphen-free id passes through unchanged.
+    """
+    sid = str(source_order_id or "")
+    parsed = parse_parallel_card_id(sid)
+    base = parsed[0] if parsed else sid
+    if "-" in base:
+        return base.rsplit("-", 1)[1]
+    return base
+
+
 # Attribute-code substring identifying the QPMN deck-count attribute
 # (e.g. "P_Size_of_deck", "Topps_size_of_deck"): when a legacy line item
 # carries it, the ordered quantity moves into its value and the wire qty
@@ -1911,15 +1931,10 @@ class OrderService:
             ).first()
 
         # 1. Fetch latest addresses from OMS. Rows land under the orderNo
-        #    (source_order_id) key — NOT the order's internal order_id — so
-        #    the payload builders cannot see them yet. Parallel cards query
-        #    with the base prefix: OMS only knows the base orderNo, never
-        #    the parallel card's own suffixed id (querying with the full id
-        #    404s in real OMS and the DEBUG stage then falls back to the
-        #    mock server's random address) — same convention as the
-        #    validate-time fetch in tasks.orders._resolve_parallel_card_addresses.
-        parsed = parse_parallel_card_id(order.source_order_id or "")
-        oms_fetch_key = parsed[0] if parsed else order.source_order_id
+        #    (the bare OMS order number, prefix stripped — see
+        #    oms_order_no) — NOT the order's internal order_id — so the
+        #    payload builders cannot see them yet.
+        oms_fetch_key = oms_order_no(order.source_order_id)
         oms_result = oms_service.fetch_order_addresses(
             oms_fetch_key, session, store_id=order.store_id
         )
