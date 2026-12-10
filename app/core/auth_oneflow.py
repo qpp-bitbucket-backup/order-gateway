@@ -11,6 +11,7 @@ from typing import List, Optional
 import hashlib
 import hmac
 import logging
+import re
 
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
@@ -81,12 +82,78 @@ def build_auth_headers(
     }
 
 
+# JavaScript Date string forms (parsed explicitly — datetime.strptime's
+# %a/%b are locale-dependent, e.g. English weekday names fail under a
+# Chinese Windows locale). Date.prototype.toString():
+#   "Thu Dec 10 2026 10:46:57 GMT+0800 (China Standard Time)"
+# Date.prototype.toUTCString():
+#   "Thu, 10 Dec 2026 02:46:57 GMT"
+_JS_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+_JS_DATE_TOSTRING_RE = re.compile(
+    r"^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
+    r"(\d{1,2}):(\d{2}):(\d{2})\s+GMT([+-])(\d{1,2})(\d{2})$"
+)
+_JS_DATE_TOUTCSTRING_RE = re.compile(
+    r"^[A-Za-z]{3},\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
+    r"(\d{1,2}):(\d{2}):(\d{2})\s+GMT$"
+)
+
+
 def _parse_iso_timestamp(timestamp: str) -> Optional[datetime]:
+    """Parse the x-oneflow-date value into an instant.
+
+    Primary format is ISO 8601 (the OneFlow contract). Also tolerated —
+    the JavaScript ``Date`` string forms some clients emit, e.g. Postman
+    scripts that string-concatenate a raw Date object:
+    ``Date.prototype.toString()`` ("Thu Dec 10 2026 10:46:57 GMT+0800
+    (China Standard Time)" — the locale-dependent parenthetical timezone
+    name is dropped, the GMT±HHMM offset pins the instant) and
+    ``Date.prototype.toUTCString()`` ("Thu, 10 Dec 2026 02:46:57 GMT",
+    treated as UTC).
+    """
+    raw = str(timestamp or "").strip()
     try:
-        normalized = timestamp.replace("Z", "+00:00")
+        normalized = raw.replace("Z", "+00:00")
         return datetime.fromisoformat(normalized)
     except (ValueError, TypeError):
-        return None
+        pass
+    # JS forms: strip the parenthetical timezone name ("(China Standard
+    # Time)" / "(中国标准时间)" / "(Coordinated Universal Time)" — locale
+    # dependent), parse everything before it.
+    js_form = raw.split("(", 1)[0].strip()
+    match = _JS_DATE_TOSTRING_RE.match(js_form)
+    if match:
+        mon, day, year, hh, mi, ss, sign, off_h, off_m = match.groups()
+        month = _JS_MONTHS.get(mon.capitalize())
+        if month is None:
+            return None
+        offset = timedelta(hours=int(off_h), minutes=int(off_m))
+        if sign == "-":
+            offset = -offset
+        try:
+            return datetime(
+                int(year), month, int(day), int(hh), int(mi), int(ss),
+                tzinfo=timezone(offset),
+            )
+        except ValueError:
+            return None
+    match = _JS_DATE_TOUTCSTRING_RE.match(js_form)
+    if match:
+        mon, day, year, hh, mi, ss = match.groups()
+        month = _JS_MONTHS.get(mon.capitalize())
+        if month is None:
+            return None
+        try:
+            return datetime(
+                int(year), month, int(day), int(hh), int(mi), int(ss),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            return None
+    return None
 
 
 def _verify_timestamp(timestamp: str, max_age: int = MAX_TIMESTAMP_AGE_SECONDS) -> bool:

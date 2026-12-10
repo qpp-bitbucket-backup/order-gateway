@@ -147,6 +147,40 @@ class TestVerifyTimestamp:
     def test_invalid(self):
         assert _verify_timestamp("garbage") is False
 
+    def test_js_date_tostring_form_accepted(self):
+        # Postman scripts that string-concatenate a raw Date sign AND send
+        # Date.prototype.toString(): "Thu Dec 10 2026 10:46:57 GMT+0800
+        # (China Standard Time)" — the parenthetical timezone name is
+        # locale-dependent and dropped; the GMT±HHMM offset pins the
+        # instant.
+        now = datetime.now(timezone.utc)
+        plus8 = timezone(timedelta(hours=8))
+        js_ts = (
+            now.astimezone(plus8).strftime("%a %b %d %Y %H:%M:%S")
+            + " GMT+0800 (China Standard Time)"
+        )
+        assert _verify_timestamp(js_ts) is True
+        # Chinese-locale parenthetical renders the same instant.
+        assert _verify_timestamp(
+            js_ts.replace("(China Standard Time)", "(中国标准时间)")
+        ) is True
+        # Offset is honored: a UTC clock 8 hours stale, dressed in +0800
+        # wall time, is rejected.
+        stale = (
+            (now - timedelta(hours=8, seconds=1))
+            .astimezone(plus8)
+            .strftime("%a %b %d %Y %H:%M:%S")
+            + " GMT+0800 (China Standard Time)"
+        )
+        assert _verify_timestamp(stale) is False
+
+    def test_js_date_toutcstring_form_accepted(self):
+        now = datetime.now(timezone.utc)
+        utc_ts = now.strftime("%a, %d %b %Y %H:%M:%S") + " GMT"
+        assert _verify_timestamp(utc_ts) is True
+        stale = (now - timedelta(hours=1)).strftime("%a, %d %b %Y %H:%M:%S") + " GMT"
+        assert _verify_timestamp(stale) is False
+
 
 class TestVerifyOneflowAuth:
     """Test the FastAPI dependency end-to-end (DB lookup patched)."""
@@ -266,6 +300,27 @@ class TestVerifyOneflowAuth:
                     f"{TOKEN}:{generate_signature(SECRET, 'POST', '/api/order', naive_form)}"
                 ),
                 x_oneflow_date=utc_form,
+                x_oneflow_algorithm=SUPPORTED_ALGORITHM,
+            ) == TOKEN
+
+    def test_js_date_tostring_headers_verify_end_to_end(self):
+        # The exact Postman pattern: a raw Date object is string-
+        # concatenated into BOTH the signed string and the x-oneflow-date
+        # header — Date.prototype.toString() form everywhere. The
+        # signature is verbatim-matched; the timestamp parser understands
+        # the JS form.
+        now = datetime.now(timezone.utc)
+        plus8 = timezone(timedelta(hours=8))
+        js_ts = (
+            now.astimezone(plus8).strftime("%a %b %d %Y %H:%M:%S")
+            + " GMT+0800 (China Standard Time)"
+        )
+        signature = generate_signature(SECRET, "POST", "/api/order", js_ts)
+        with patch("app.core.auth_oneflow._get_client_by_token", return_value=_fake_client()):
+            assert verify_oneflow_auth(
+                request=_fake_request(), session=None,
+                x_oneflow_authorization=f"{TOKEN}:{signature}",
+                x_oneflow_date=js_ts,
                 x_oneflow_algorithm=SUPPORTED_ALGORITHM,
             ) == TOKEN
 
