@@ -12,17 +12,15 @@ USE_MOCK = False
 
 
 def _vfs_order_id(order: Order) -> str:
-    """VFS-facing order id for postback payloads.
-
-    VFS keys orders by the id it originally submitted — shipment suffix
-    intact, e.g. ``<OMS no>_S<shipment>`` — while the gateway stores orders
-    under the normalized main part (the suffix is stripped at intake, see
-    ``_strip_vfs_shipment_suffix``); the raw VFS submission is preserved in
-    ``order_data["sourceOrderId"]``. Postbacks must echo VFS's own id, so
-    prefer that value and fall back to the stored column (legacy rows or
-    orders whose order_data lacks the field).
+    """VFS-facing ``orderId`` for postback payloads: our internal
+    ``order.order_id`` UUID — the ``_id`` the gateway returned to VFS in the
+    create-order response, which VFS stores and keys its status data on
+    (docs/examples/siteflow_data_examples.md: Order Creation Response
+    ``_id`` == Order Status Response ``orderId``). NOT any sourceOrderId
+    form — that is VFS's own submission vocabulary and is not what the
+    postback contract's ``orderId`` refers to.
     """
-    return str((order.order_data or {}).get("sourceOrderId") or order.source_order_id or "")
+    return str(order.order_id or "")
 
 
 class VFSService:
@@ -35,11 +33,9 @@ class VFSService:
         a distinct shape from the generic status postback used for every
         other status.
 
-        ``orderId`` here is VFS's own order id — the raw id VFS submitted
-        (``order_data["sourceOrderId"]``, shipment suffix intact; falls
-        back to the stored ``source_order_id`` — see ``_vfs_order_id``).
-        ``order.order_id`` is our internal id (``_id`` in VFS's own
-        vocabulary), which VFS has no use for in an inbound postback.
+        ``orderId`` here is the SiteFlow ``_id`` the gateway returned to VFS
+        at order creation — our internal ``order.order_id`` UUID (see
+        ``_vfs_order_id``); VFS keys its shipped-status data on that id.
 
         ``shippedDate``/``trackingNumber``/``trackingUrl`` come from the
         inbound QPMN ``package_shipped`` event (``shipments[0]``, QPMN's own
@@ -87,6 +83,7 @@ class VFSService:
         order: Order,
         event_status: str,
         shipments: Optional[List[Dict[str, Any]]] = None,
+        payload_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         POST an order status postback to VFS.
@@ -95,6 +92,11 @@ class VFSService:
         at order creation — diverges from HP Site Flow's documented behavior
         (docs/system-design-and-postback-investigation.md §8.1). No fallback:
         orders without a postbackAddress are skipped.
+
+        *payload_override* sends that body verbatim instead of the standard
+        generic/shipped shape (used by scripts/test_vfs_webhook.py to test
+        custom payloads); ``None`` (the default, every production caller)
+        builds the standard body.
 
         Auth: none — confirmed empirically. The shared OMS endpoint 401s
         without HUB4, but the dedicated VFS webhook path accepts plain
@@ -111,10 +113,12 @@ class VFSService:
             )
             return {"success": False, "message": "postbackAddress not set on order"}
 
-        if event_status == OrderStatus.SHIPPED.value:
+        if payload_override is not None:
+            payload: Dict[str, Any] = payload_override
+        elif event_status == OrderStatus.SHIPPED.value:
             payload = self._build_shipped_payload(order, shipments)
         else:
-            payload: Dict[str, Any] = {
+            payload = {
                 "orderId": _vfs_order_id(order),
                 "status": event_status,
             }
@@ -123,7 +127,7 @@ class VFSService:
             return _mock_postback_response(_vfs_order_id(order), event_status, {}, payload)
 
         logger.info(
-            "[VFS] POST postback status=%s sourceOrderId=%s url=%s",
+            "[VFS] POST postback status=%s orderId=%s url=%s",
             event_status,
             _vfs_order_id(order),
             postback_url,
@@ -159,7 +163,30 @@ class VFSService:
         # 5xx / other — raise so the Celery task retries.
         response.raise_for_status()
 
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            # HTTP 200 without the JSON success envelope (e.g. the test
+            # endpoint replies with an empty body or plain text): the
+            # transport-level POST was accepted — treat it as delivered
+            # rather than crashing into Celery retries (retrying cannot
+            # produce a body the endpoint never sends). The raw text rides
+            # on the result for the audit trail.
+            raw_body = (response.text or "").strip()
+            logger.warning(
+                "[VFS] Postback returned HTTP 200 with a non-JSON body for order %s: %r",
+                order.source_order_id,
+                raw_body[:200],
+            )
+            return {
+                "success": True,
+                "status_code": response.status_code,
+                "response": raw_body or None,
+                "request_headers": request_headers,
+                "request_payload": payload,
+            }
         if not body.get("success"):
             logger.warning(
                 "[VFS] Postback returned success=false for order %s: %s",
