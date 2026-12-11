@@ -11,6 +11,20 @@ logger = logging.getLogger(__name__)
 USE_MOCK = False
 
 
+def _vfs_order_id(order: Order) -> str:
+    """VFS-facing order id for postback payloads.
+
+    VFS keys orders by the id it originally submitted — shipment suffix
+    intact, e.g. ``<OMS no>_S<shipment>`` — while the gateway stores orders
+    under the normalized main part (the suffix is stripped at intake, see
+    ``_strip_vfs_shipment_suffix``); the raw VFS submission is preserved in
+    ``order_data["sourceOrderId"]``. Postbacks must echo VFS's own id, so
+    prefer that value and fall back to the stored column (legacy rows or
+    orders whose order_data lacks the field).
+    """
+    return str((order.order_data or {}).get("sourceOrderId") or order.source_order_id or "")
+
+
 class VFSService:
     """Service for pushing order status postbacks to a per-order VFS webhook endpoint."""
 
@@ -21,8 +35,10 @@ class VFSService:
         a distinct shape from the generic status postback used for every
         other status.
 
-        ``orderId`` here is VFS's own order id, i.e. ``order.source_order_id``
-        — ``order.order_id`` is our internal id (``_id`` in VFS's own
+        ``orderId`` here is VFS's own order id — the raw id VFS submitted
+        (``order_data["sourceOrderId"]``, shipment suffix intact; falls
+        back to the stored ``source_order_id`` — see ``_vfs_order_id``).
+        ``order.order_id`` is our internal id (``_id`` in VFS's own
         vocabulary), which VFS has no use for in an inbound postback.
 
         ``shippedDate``/``trackingNumber``/``trackingUrl`` come from the
@@ -53,7 +69,7 @@ class VFSService:
             )
 
         return {
-            "orderId": order.source_order_id,
+            "orderId": _vfs_order_id(order),
             "shippedDate": shipped_date,
             "trackingNumber": shipment.get("trackingNumber"),
             "trackingUrl": shipment.get("trackingUrl"),
@@ -99,17 +115,17 @@ class VFSService:
             payload = self._build_shipped_payload(order, shipments)
         else:
             payload: Dict[str, Any] = {
-                "orderId": order.source_order_id,
+                "orderId": _vfs_order_id(order),
                 "status": event_status,
             }
 
         if USE_MOCK:
-            return _mock_postback_response(order.source_order_id, event_status, {}, payload)
+            return _mock_postback_response(_vfs_order_id(order), event_status, {}, payload)
 
         logger.info(
             "[VFS] POST postback status=%s sourceOrderId=%s url=%s",
             event_status,
-            order.source_order_id,
+            _vfs_order_id(order),
             postback_url,
         )
 
@@ -135,6 +151,7 @@ class VFSService:
                 "message": error_body.get("errorMsg", f"HTTP {response.status_code}"),
                 "error_code": error_body.get("errorCode"),
                 "status_code": response.status_code,
+                "response": error_body if error_body else response.text,
                 "request_headers": request_headers,
                 "request_payload": payload,
             }
@@ -153,6 +170,8 @@ class VFSService:
                 "success": False,
                 "message": body.get("errorMsg", "VFS returned success=false"),
                 "error_code": body.get("errorCode"),
+                "status_code": response.status_code,
+                "response": body,
                 "request_headers": request_headers,
                 "request_payload": payload,
             }

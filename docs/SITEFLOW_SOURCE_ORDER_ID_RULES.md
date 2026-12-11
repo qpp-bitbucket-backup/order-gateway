@@ -182,6 +182,7 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 - **`GET /api/order/details/{order_id}`**：以網關內部 UUID（建單響應的 `_id`）查詢，**不**用 sourceOrderId；parallel card 訂單響應中 `orderData.items[].barcode` 回填 QPMN supplierStockNo（`barcode + 補零 + item 序號`，固定 15 位）
 - **QPMN 推送**：`externalOrderNumber`（open）/ `thirdOrderNumber`（legacy）= `qpmn_external_order_number(order)`；parallel card 的 `supplierStockNo` 使用 base card 的 `store_order_id` 派生 barcode
 - **QPMN 入站 webhook**：按 `store_order_id` / `x-qpmn-event-id` 匹配，不涉及 sourceOrderId 解析
+- **VFS 狀態 postback**（`send_status_postback`，[`app/services/vfs.py`](../app/services/vfs.py)）：payload 的 `orderId` **必須回傳 VFS 自己提交的原始 id**（`order_data["sourceOrderId"]`，含 `_S<shipment>` 尾碼），而非入庫時剝尾碼的 `source_order_id` — VFS 按原始提交 id 鍵控訂單；`order_data` 缺失該鍵時回退 `source_order_id`（舊數據行）。詳見 `_vfs_order_id()` helper。
 
 ---
 
