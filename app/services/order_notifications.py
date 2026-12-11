@@ -133,27 +133,64 @@ def enqueue_status_change_email(
 
     category = return_rework_notification_category(order, to_status)
     if category == RETURN_REWORK_CATEGORY:
-        category_log = NotificationEmailLog(
-            order_id=order.order_id,
-            source_order_id=order.source_order_id,
-            store_id=order.store_id,
-            from_status=from_status.value if from_status else None,
-            to_status=to_status.value,
-            level=level.value,
-            category=category,
-            message=(message or "")[:1000] or None,
-            process_status=WebhookProcessStatus.RECEIVED,
-        )
-        session.add(category_log)
-        session.commit()
-        session.refresh(category_log)
-        notify_order_status_email.delay(log_id=category_log.id)
-        logger.info(
-            "[notify] %s email dispatched for %s transition of order %s (log %s)",
-            category, to_status.value, order.order_id, category_log.id,
+        enqueue_return_rework_category_email(
+            session, order, from_status, to_status, level, message,
         )
 
     return log.id
+
+
+def enqueue_return_rework_category_email(
+    session: Session,
+    order: Order,
+    from_status: Optional[OrderStatus],
+    to_status: OrderStatus,
+    level: NotificationLevel,
+    message: str,
+) -> Optional[int]:
+    """
+    Persist and dispatch a ``return_rework``-category email row only.
+
+    The same row ``enqueue_status_change_email`` creates for transitions
+    belonging to the return/rework notification type (see
+    ``return_rework_notification_category``), extracted so callers outside
+    the level-based flow can notify that group directly — e.g. a parallel
+    card cancelled because its base card received a return request (a
+    CANCELLED transition that does not belong to the category by
+    ``(order, to_status)`` alone). No level-based row is created and no
+    VFS/OMS postback is triggered.
+
+    Call only AFTER the status change has been committed. Returns the
+    category log id, or ``None`` when the transition is muted.
+    """
+    if to_status in EMAIL_MUTED_STATUSES:
+        return None
+
+    # Lazy import: tasks.notifications pulls in the task graph (and would
+    # circularly import services through app.tasks.orders) — same pattern
+    # as enqueue_status_change_email above.
+    from app.tasks.notifications import notify_order_status_email
+
+    category_log = NotificationEmailLog(
+        order_id=order.order_id,
+        source_order_id=order.source_order_id,
+        store_id=order.store_id,
+        from_status=from_status.value if from_status else None,
+        to_status=to_status.value,
+        level=level.value,
+        category=RETURN_REWORK_CATEGORY,
+        message=(message or "")[:1000] or None,
+        process_status=WebhookProcessStatus.RECEIVED,
+    )
+    session.add(category_log)
+    session.commit()
+    session.refresh(category_log)
+    notify_order_status_email.delay(log_id=category_log.id)
+    logger.info(
+        "[notify] %s email dispatched for %s transition of order %s (log %s)",
+        RETURN_REWORK_CATEGORY, to_status.value, order.order_id, category_log.id,
+    )
+    return category_log.id
 
 
 def resolve_notification_recipients(

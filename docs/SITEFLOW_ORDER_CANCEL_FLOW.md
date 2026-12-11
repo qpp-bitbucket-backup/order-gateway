@@ -246,6 +246,11 @@ QPMN 在店鋪訂單項被取消時推送 `order_item_canceled` 事件
    - `notify_vfs`：向訂單 `order_data.postbackAddress` 推送
      `{"orderId": <source_order_id>, "status": "cancelled"}`；
    - WARNING 級狀態變更郵件。
+5. 取消的訂單是**母卡（base card）**時，同樣觸發**平行卡級聯取消**（第 8 節表
+   「平行卡級聯取消」行，`cancel_parallel_cards_of_base(trigger="cancel")`）——
+   QPMN 自身發起取消時已過收貨回執的平行卡也能被取消；OMS/VFS API 取消的
+   `order_item_canceled` 回執 echo 走「已取消」短路分支（級聯已在端點完成），
+   不會重複級聯。
 
 ---
 
@@ -259,6 +264,7 @@ QPMN 在店鋪訂單項被取消時推送 `order_item_canceled` 事件
 | `source_order_id` 釋放 | `CANCELLED` 訂單不參與重複檢測，同一 `source_order_id` 可重新提交新訂單 |
 | 平台軟刪除 | `CANCELLED` 屬於 `DELETABLE_STATUSES`：未推送過 QPMN（無 `store_order_id`）的終端訂單可經平台 API 軟刪除（`order_deleted` 日誌） |
 | 平行卡版本鏈 | 提交版本 N（N ≥ 2）要求前一版本已處於 `CANCELLED` 狀態，否則拒絕提交（`"still being processed"`） |
+| **平行卡級聯取消** | OMS/VFS 取消 API 對**母卡（base card）**取消成功（QPMN 確認、本地轉 `cancelled`）後，級聯取消其所有**未出貨**的活躍平行卡：`printready`/`printed`/`produced` 走 QPMN shipment-cancel（§3.4），更早狀態走 order-cancel（§3.3，未推送過 QPMN 的直接本地取消）；已出貨（`shipped`/`returning`/`returncompleted`）跳過 + Sentry 告警人工處理。非阻塞（失敗僅記日誌+告警），**不向 OMS/VFS 發平行卡 postback**，僅通知 `return_rework` 組（見 `cancel_parallel_cards_of_base(trigger="cancel")`）。晚於母卡取消才提交的平行卡仍由 webhook `order_item_received` 自動取消兜底。注意：內容更新（取消+重建，入口 2）不觸發級聯 |
 
 ---
 

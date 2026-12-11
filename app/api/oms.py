@@ -35,7 +35,7 @@ from sqlmodel import Session, select
 from app.core.auth_oms import verify_oms_auth
 from app.core.config import settings
 from app.core.database import get_session
-from app.models.order import Order, OrderStatus
+from app.models.order import Order, OrderStatus, OrderType
 from app.models.order_cancel_record import OrderCancelRecord, OrderCancelRecordStatus
 from app.models.webhook_log import WebhookDirection, WebhookLog, WebhookProcessStatus
 from app.schemas.order import (
@@ -341,6 +341,21 @@ def oms_cancel_order(
                 404,
             )
 
+        # Once QPMN confirms the BASE card's cancellation, cascade to its
+        # not-yet-shipped parallel cards (they ship in the base's package).
+        # Non-blocking: per-card failures only log + alert; late-arriving
+        # parallel cards stay covered by the webhook's order_item_received
+        # auto-cancel. Same notification rules as the return flow (no
+        # VFS/OMS postback for the cards, return_rework email only).
+        if order.type == OrderType.BASE_CARD:
+            try:
+                order_service.cancel_parallel_cards_of_base(session, order, trigger="cancel")
+            except Exception as e:
+                _log_request(endpoint, {
+                    "source_order_id": source_order_id,
+                    "parallel_card_cancel_error": str(e),
+                })
+
         resp = OMSOrderActionResponse(
             success=True,
             message="Order cancelled successfully",
@@ -420,6 +435,18 @@ def oms_return_order(
         # Idempotent: an order already in (or past) the return flow is
         # reported as success so a retried return request never errors.
         if order.status in (OrderStatus.RETURNING, OrderStatus.RETURN_COMPLETED):
+            # A retried return request on an order still RETURNING also
+            # re-triggers the parallel-card cancel — a per-card failure on
+            # the first attempt self-heals here (cancelled cards are
+            # excluded by the lookup, so this is idempotent).
+            if order.status == OrderStatus.RETURNING:
+                try:
+                    order_service.cancel_parallel_cards_of_base(session, order)
+                except Exception as e:
+                    _log_request(endpoint, {
+                        "source_order_id": source_order_id,
+                        "parallel_card_cancel_error": str(e),
+                    })
             resp = OMSOrderActionResponse(
                 success=True,
                 message="Order return already requested",

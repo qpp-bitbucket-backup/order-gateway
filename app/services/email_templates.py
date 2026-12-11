@@ -205,6 +205,7 @@ def render_order_status_email(
     view_url: str = "",
     cooling_off_seconds: Optional[int] = None,
     shipments: Optional[List[Dict[str, Any]]] = None,
+    reminder: str = "",
 ) -> Tuple[str, str, str]:
     """
     Render the order status change notification email.
@@ -226,6 +227,12 @@ def render_order_status_email(
     details — used for rework-order shipped notifications so the
     after-sales recipients get the logistics details; omitted entirely
     when None/empty.
+
+    *reminder* renders an amber action callout after the details table
+    ("REMINDER:" line in the text body) — used by the parallel-card cancel
+    email to tell the after-sales team to coordinate with Topps customer
+    service about the already-received special card packages; omitted when
+    empty.
     """
     level_token = escape((level or "info").upper())
     # Newly created orders enter their first status with no previous one
@@ -293,6 +300,7 @@ def render_order_status_email(
         f"Order status change notification [{level_token}]\n\n"
         + "\n".join(f"{label}: {value}" for label, value in fields if value)
         + shipments_text
+        + (f"\nREMINDER: {reminder}" if reminder else "")
         + (f"\nView Details: {view_url}" if view_url else "")
         + "\n"
     )
@@ -318,11 +326,23 @@ def render_order_status_email(
             f'background-color:#4f46e5;color:#ffffff;text-decoration:none;'
             f'border-radius:4px;">View Details</a></p>'
         )
+    # Amber action callout for the parallel-card cancel reminder (and any
+    # future action item): visually distinct from the neutral detail table.
+    reminder_html = ""
+    if reminder:
+        reminder_html = (
+            f'<p style="margin:16px 0 0;padding:10px 14px;'
+            f'background-color:#fff7e6;border-left:4px solid #f59e0b;'
+            f'color:#7c2d12;font-size:13px;">'
+            f'<strong>Reminder:</strong> {escape(reminder)}</p>'
+        )
+
     body_html = (
         f'<p>Order Details:</p>'
         f'<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         f'style="border-collapse:collapse;font-size:13px;">{rows}</table>'
         f'{shipments_html}'
+        f'{reminder_html}'
         f'{button_html}'
     )
     # Header tint follows the notification level (LEVEL_HEADER_BG); other
