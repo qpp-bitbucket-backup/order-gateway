@@ -1,30 +1,28 @@
-"""VFS status postbacks must echo VFS's own order id.
+"""VFS status postback ``orderId`` semantics.
 
-The gateway stores orders under the normalized main part of the
-sourceOrderId (shipment suffix stripped at intake — see
-``_strip_vfs_shipment_suffix`` / docs/SITEFLOW_SOURCE_ORDER_ID_RULES.md),
-while the raw VFS submission (suffix intact, e.g.
-``UAT202612011126220001_S1000008``) is preserved in
-``order_data["sourceOrderId"]``. VFS keys orders by the id it originally
-submitted, so postback payloads must use that raw value, falling back to
-the stored column only when order_data lacks it (legacy rows).
+The postback contract's ``orderId`` is the SiteFlow ``_id`` the gateway
+returned to VFS in the create-order response — the gateway's internal
+``order.order_id`` UUID (docs/examples/siteflow_data_examples.md: Order
+Creation Response ``_id`` == Order Status Response ``orderId``). It is NOT
+any sourceOrderId form (raw or normalized) — those are VFS's own
+submission vocabulary.
 """
 from unittest.mock import MagicMock, patch
 
 from app.models.order import Order, OrderStatus
 from app.services.vfs import _vfs_order_id, vfs_service
 
-RAW_ID = "UAT202612011126220001_S1000008"
 STORED_ID = "UAT202612011126220001"
+RAW_ID = "UAT202612011126220001_S1000008"
 POSTBACK_URL = "https://vfs.example/hook"
 
 
-def _order(*, source_order_id, raw_source_order_id=None):
+def _order(*, order_id="ord-1", source_order_id=STORED_ID, raw_source_order_id=None):
     order_data = {"postbackAddress": POSTBACK_URL}
     if raw_source_order_id is not None:
         order_data["sourceOrderId"] = raw_source_order_id
     return Order(
-        order_id="ord-1",
+        order_id=order_id,
         source_account="acct",
         source_order_id=source_order_id,
         order_data=order_data,
@@ -33,25 +31,24 @@ def _order(*, source_order_id, raw_source_order_id=None):
 
 
 class TestVfsOrderIdResolution:
-    def test_prefers_raw_order_data_id(self):
-        order = _order(source_order_id=STORED_ID, raw_source_order_id=RAW_ID)
-        assert _vfs_order_id(order) == RAW_ID
+    def test_returns_internal_order_id(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        assert _vfs_order_id(order) == "6a7b481e9d554ec5d53d63f6"
 
-    def test_falls_back_to_stored_column_when_missing(self):
-        order = _order(source_order_id="LEGACY-1")
-        assert _vfs_order_id(order) == "LEGACY-1"
-
-    def test_empty_raw_value_falls_back(self):
-        order = _order(source_order_id=STORED_ID, raw_source_order_id="")
-        assert _vfs_order_id(order) == STORED_ID
+    def test_ignores_source_order_id_forms(self):
+        # Neither the stored (normalized) id nor the raw order_data id is
+        # what the postback contract's orderId refers to.
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
+        assert _vfs_order_id(order) == "6a7b481e9d554ec5d53d63f6"
 
 
 class TestPostbackPayloadOrderId:
-    def _capture_post(self, order, event_status, shipments=None):
+    def _capture_post(self, order, event_status, shipments=None, payload_override=None, resp=None):
         captured = {}
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = {"success": True}
+        if resp is None:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"success": True}
 
         class _FakeClient:
             def __init__(self, *args, **kwargs):
@@ -71,22 +68,23 @@ class TestPostbackPayloadOrderId:
         with patch("app.services.vfs.httpx.Client", _FakeClient):
             result = vfs_service.send_status_postback(
                 order, event_status, shipments=shipments,
+                payload_override=payload_override,
             )
         return result, captured
 
-    def test_generic_payload_uses_raw_id(self):
-        order = _order(source_order_id=STORED_ID, raw_source_order_id=RAW_ID)
+    def test_generic_payload_uses_internal_order_id(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
         result, captured = self._capture_post(order, "produced")
 
         assert result["success"] is True
         assert result["request_payload"] == {
-            "orderId": RAW_ID, "status": "produced",
+            "orderId": "6a7b481e9d554ec5d53d63f6", "status": "produced",
         }
         assert captured["url"] == POSTBACK_URL
-        assert captured["json"] == {"orderId": RAW_ID, "status": "produced"}
+        assert captured["json"] == {"orderId": "6a7b481e9d554ec5d53d63f6", "status": "produced"}
 
-    def test_shipped_payload_uses_raw_id(self):
-        order = _order(source_order_id=STORED_ID, raw_source_order_id=RAW_ID)
+    def test_shipped_payload_uses_internal_order_id(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
         order.creation_payload = {"shippingMethod": "standard"}
         result, captured = self._capture_post(order, "shipped", shipments=[{
             "shipDate": 1793867400500,
@@ -97,20 +95,60 @@ class TestPostbackPayloadOrderId:
 
         payload = captured["json"]
         assert result["success"] is True
-        assert payload["orderId"] == RAW_ID
+        assert payload["orderId"] == "6a7b481e9d554ec5d53d63f6"
         assert payload["status"] == "shipped"
         assert payload["trackingNumber"] == "SF123"
         assert payload["carrier"]["code"] == "SF"
         assert payload["carrier"]["service"] == "standard"
 
-    def test_fallback_to_stored_id_without_raw(self):
-        order = _order(source_order_id="LEGACY-1")
-        _, captured = self._capture_post(order, "produced")
+    def test_custom_payload_override_sent_verbatim(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        override = {
+            "orderId": "6a7b481e9d554ec5d53d63f6",
+            "status": "produced", "note": "custom",
+        }
+        result, captured = self._capture_post(
+            order, "produced", payload_override=override,
+        )
 
-        assert captured["json"] == {"orderId": "LEGACY-1", "status": "produced"}
+        assert result["success"] is True
+        assert captured["json"] == override
+        assert result["request_payload"] == override
+
+    def test_http_200_with_empty_body_is_delivered(self):
+        # The test VFS endpoint (triggerShipmentShipped.php) replies with
+        # HTTP 200 and an empty body — response.json() raises, the postback
+        # is still delivered at the HTTP level.
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = ""
+        resp.json.side_effect = ValueError(
+            "Expecting value: line 1 column 1 (char 0)"
+        )
+        result, _ = self._capture_post(order, "produced", resp=resp)
+
+        assert result["success"] is True
+        assert result["status_code"] == 200
+        assert result["response"] is None
+        assert result["request_payload"] == {
+            "orderId": "6a7b481e9d554ec5d53d63f6", "status": "produced",
+        }
+
+    def test_http_200_with_non_json_text_body_is_delivered(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "OK"
+        resp.json.side_effect = ValueError("Expecting value: line 1 column 1 (char 0)")
+        result, _ = self._capture_post(order, "produced", resp=resp)
+
+        assert result["success"] is True
+        assert result["status_code"] == 200
+        assert result["response"] == "OK"
 
     def test_missing_postback_address_skips_send(self):
-        order = _order(source_order_id=STORED_ID, raw_source_order_id=RAW_ID)
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
         order.order_data = {}
         result = vfs_service.send_status_postback(order, "produced")
 
