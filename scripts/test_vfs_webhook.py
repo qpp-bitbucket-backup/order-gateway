@@ -3,20 +3,36 @@
 Loads an existing order by internal order_id or sourceOrderId (newest
 version wins; a base-card id with its `_S<shipment>` suffix is retried
 against the stripped main part, mirroring `_find_order_for_vfs_cancel`),
-resolves the VFS-facing orderId (the RAW `order_data["sourceOrderId"]`
-VFS submitted — see `_vfs_order_id`), and POSTs a status postback DIRECTLY
-through `vfs_service.send_status_postback`:
+and POSTs a status postback DIRECTLY through
+`vfs_service.send_status_postback`. The payload's ``orderId`` is the
+SiteFlow ``_id`` the gateway returned to VFS at creation — the gateway's
+internal ``order.order_id`` UUID (see `_vfs_order_id`):
 
   * no Celery worker, no WebhookLog rows, no order status change — the
     real VFS endpoint receives the exact production payload shape;
-  * generic body `{"orderId": <raw id>, "status": ...}` for every status;
+  * generic body `{"orderId": <order_id>, "status": ...}` for every status;
     `shipped` gets the dedicated body with a clearly-marked SAMPLE shipment
     (tracking fields are read from the QPMN package_shipped event shape,
     which a manual test does not have).
 
+A CUSTOM payload can be supplied as arg 3 — either a path to a JSON file
+or inline JSON text. It is sent verbatim (the standard body is skipped)
+after two placeholder substitutions on the raw text:
+
+  * ``{orderId}`` -> the order's internal order_id (the SiteFlow ``_id``);
+  * ``{status}``  -> the status argument value.
+
 Usage:
-    python scripts/test_vfs_webhook.py <order_id|sourceOrderId>              # status=produced
-    python scripts/test_vfs_webhook.py <order_id|sourceOrderId> <status>    # e.g. shipped / printed / cancelled
+    python scripts/test_vfs_webhook.py <order_id|sourceOrderId>                       # status=produced
+    python scripts/test_vfs_webhook.py <order_id|sourceOrderId> <status>              # e.g. shipped / printed / cancelled
+    python scripts/test_vfs_webhook.py <id> produced payload.json                     # custom body from a file
+    python scripts/test_vfs_webhook.py <id> produced '{\"orderId\":\"{orderId}\",\"status\":\"{status}\"}'
+
+Windows quoting warning: PowerShell 5.1 / cmd EAT the double quotes of a
+plain '...{"k":"v"}...' inline JSON argument (it reaches Python without
+any quotes and fails to parse). Either escape every inner quote as \"
+inside the single-quoted string (last example above), or — simplest —
+write the payload to a JSON file and pass its path.
 """
 import json
 import logging
@@ -69,12 +85,57 @@ def _load_order(session: Session, key: str) -> Order | None:
     return None
 
 
+def _parse_custom_payload(raw: str, order_id_value: str, status_value: str) -> dict:
+    """Load the custom payload from inline JSON text or a JSON file path,
+    substituting the ``{orderId}`` / ``{status}`` placeholders on the raw
+    text before parsing. Returns the dict, or raises SystemExit with a
+    readable error."""
+    # Shells can leave a symmetric quote wrap on the argument (cmd passes
+    # '...' through literally) — strip it before deciding the argument kind.
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    source = "inline JSON"
+    if not text.startswith(("{", "[")):
+        path = text
+        if not os.path.isfile(path):
+            print(
+                f"Payload argument is neither inline JSON nor an existing file: {raw!r}"
+            )
+            sys.exit(1)
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        source = path
+    text = text.replace("{orderId}", order_id_value).replace("{status}", status_value)
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        print(f"Invalid JSON payload: {exc}")
+        if source == "inline JSON":
+            print(
+                "  hint: Windows shells often EAT the double quotes of inline JSON\n"
+                "        (the argument reached Python as: " + text[:200] + ")\n"
+                "        - PowerShell 5.1: escape every inner quote as \\\" inside the\n"
+                "          single-quoted string:\n"
+                "            '{\\\"orderId\\\":\\\"X\\\",\\\"status\\\":\\\"printed\\\"}'\n"
+                "        - or put the payload in a JSON file and pass its path\n"
+                "          (simplest, no quoting issues)"
+            )
+        sys.exit(1)
+    if not isinstance(payload, dict):
+        print(f"Custom payload must be a JSON object, got {type(payload).__name__}.")
+        sys.exit(1)
+    return payload
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         print(
-            "Usage: python scripts/test_vfs_webhook.py <order_id|sourceOrderId> [status]\n"
-            "  status defaults to 'produced'; any OrderStatus value works "
-            "(produced / printed / shipped / cancelled / ...)."
+            "Usage: python scripts/test_vfs_webhook.py <order_id|sourceOrderId> [status] [payload]\n"
+            "  status   defaults to 'produced'; any OrderStatus value works "
+            "(produced / printed / shipped / cancelled / ...)\n"
+            "  payload  optional custom JSON body — a file path or inline JSON "
+            "text, with {orderId}/{status} placeholders"
         )
         return
     key = sys.argv[1]
@@ -94,20 +155,25 @@ def main() -> None:
 
         postback_url = (order.order_data or {}).get("postbackAddress")
         print(f"order: {order.order_id}")
+        print(f"  orderId (sent, = _id):      {order.order_id}")
         print(f"  source_order_id (stored):   {order.source_order_id}")
         print(f"  order_data.sourceOrderId:   {(order.order_data or {}).get('sourceOrderId')!r}")
-        print(f"  VFS-facing orderId (sent):  {_vfs_order_id(order)}")
         print(f"  type: {order.type.value}, status: {order.status.value}")
         print(f"  postbackAddress:            {postback_url!r}")
         if not postback_url:
             print("-> No postbackAddress on this order; nothing to send.")
             return
 
+        custom_payload = None
+        if len(sys.argv) > 3:
+            custom_payload = _parse_custom_payload(
+                sys.argv[3], _vfs_order_id(order), event_status.value,
+            )
         # The shipped body's tracking fields come from the QPMN
         # package_shipped event; a manual test has none — inject a
         # clearly-marked sample so the full shipped shape is exercised.
         shipments = None
-        if event_status == OrderStatus.SHIPPED:
+        if custom_payload is None and event_status == OrderStatus.SHIPPED:
             shipments = [{
                 "shipDate": int(datetime.now(timezone.utc).timestamp() * 1000),
                 "trackingNumber": "TRACK-LOCAL-0001",
@@ -119,11 +185,14 @@ def main() -> None:
         # Build the exact body send_status_postback will POST (same builder,
         # same inputs) so the request body is printed on EVERY outcome —
         # including the 5xx/network path, where no result dict comes back.
-        request_body = (
-            vfs_service._build_shipped_payload(order, shipments)
-            if event_status == OrderStatus.SHIPPED
-            else {"orderId": _vfs_order_id(order), "status": event_status.value}
-        )
+        # A custom payload is sent verbatim instead of the standard body.
+        if custom_payload is not None:
+            request_body = custom_payload
+            print("-> using CUSTOM payload (standard body skipped)")
+        elif event_status == OrderStatus.SHIPPED:
+            request_body = vfs_service._build_shipped_payload(order, shipments)
+        else:
+            request_body = {"orderId": _vfs_order_id(order), "status": event_status.value}
         print(f"\nsending postback: status={event_status.value} -> {postback_url}")
         print("  request headers: {'Content-Type': 'application/json'}")
         print(
@@ -134,6 +203,7 @@ def main() -> None:
         try:
             result = vfs_service.send_status_postback(
                 order, event_status.value, shipments=shipments,
+                payload_override=custom_payload,
             )
         except httpx.HTTPStatusError as exc:
             # 5xx — raise_for_status() raised; the response is on the exception.
