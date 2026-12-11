@@ -84,7 +84,7 @@ VFS 提交 orderData.sourceOrderId
 ### 2.4 Parallel card 偵測與版本鏈（[`app/api/orders.py:709-801`](../app/api/orders.py)）
 
 - 用**提交的完整 id** 經 `parse_parallel_card_id()` 解析出 `(base, version, shipping_no)`
-- `find_parallel_card_parent()`（[`app/services/order.py:473`](../app/services/order.py)）以 base 部分（可選 store 限定）查找 base card 訂單：
+- `find_parallel_card_parent()`（[`app/services/order.py`](../app/services/order.py)）以 base 部分（可選 store 限定）查找 base card 訂單（**軟刪除行不可見；設計變更多版本家族中活躍行優先（新→舊），全家族已取消時回退最新取消行** — 狀態檢查/地址/barcode 繼承均指向**當前**母卡）：
   - **命中** → 該訂單 `type=PARALLEL_CARD`，items/shipments 驗證整體跳過（payload 仍需攜帶至少一個 item）
   - **未命中**（格式像 parallel card 但 base card 不存在）→ **400 拒絕**（防止產生永遠無法解析 parent 的孤兒訂單 — barcode / 地址繼承都依賴 parent）
 - **版本鏈規則**（`version ≥ 2` 時）：前一版本（`{base}-{N-1}_S{shipping}` 或 `{base}_{N-1}_S{shipping}` 兩種分隔符都查）必須**存在**且**已 CANCELLED**：

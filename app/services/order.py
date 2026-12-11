@@ -417,6 +417,26 @@ def oms_order_no(source_order_id: Optional[str]) -> str:
     return base
 
 
+def oms_notification_order_no(source_order_id: Optional[str]) -> str:
+    """The OMS-facing ``orderNo`` for STATUS notifications (API-002).
+
+    Unlike ``oms_order_no`` (address fetches — the whole family shares the
+    base card's OMS order), OMS tracks a PARALLEL CARD's status under the
+    bare OMS number with the parallel suffix intact: e.g. the parallel
+    card ``CN-db98038c-UAT202612011140210001-2_S1305500`` is reported as
+    ``UAT202612011140210001-2_S1305500`` — the VFS store prefix is
+    stripped, the ``{sep}{version}_S{shipping}`` tail is kept with its
+    original separator. A non-parallel id is identical to
+    ``oms_order_no``.
+    """
+    sid = str(source_order_id or "")
+    parsed = parse_parallel_card_id(sid)
+    if not parsed:
+        return oms_order_no(sid)
+    base = parsed[0]
+    return oms_order_no(base) + sid[len(base):]
+
+
 # Attribute-code substring identifying the QPMN deck-count attribute
 # (e.g. "P_Size_of_deck", "Topps_size_of_deck"): when a legacy line item
 # carries it, the ordered quantity moves into its value and the wire qty
@@ -678,7 +698,7 @@ class OrderService:
         store_id: Optional[str] = None,
     ) -> Optional[Order]:
         """
-        Detect a parallel-card order.
+        Detect a parallel-card order and resolve its base card.
 
         A parallel-card ``source_order_id`` follows the format
         ``aaaaaaa[-_]b_Sccccc`` (e.g. ``CN-TEST20260811-1_S1055552`` or
@@ -687,16 +707,37 @@ class OrderService:
         ``source_order_id``. When that base card order exists (optionally
         scoped to *store_id*), the incoming order is a parallel card of it.
 
+        Soft-deleted rows (``is_active=False``) are invisible — a soft
+        delete releases the source_order_id. Among the remaining versions
+        of a design-change family (same source_order_id, old rows
+        CANCELLED, newest one live), the LIVE row wins (newest first), so
+        status checks — e.g. the webhook's "is the base cancelled?"
+        auto-cancel gate, address/barcode inheritance — answer for the
+        CURRENT base; the latest cancelled row is the fallback when every
+        version is cancelled (the family still exists, so the parallel
+        card is still detected — TI-97's push-then-auto-cancel flow).
+
         Returns the matched base card Order, otherwise ``None``.
         """
         parsed = parse_parallel_card_id(source_order_id)
         if not parsed:
             return None
         base_id = parsed[0]
-        query = select(Order).where(Order.source_order_id == base_id)
-        if store_id:
-            query = query.where(Order.store_id == store_id)
-        return session.exec(query).first()
+
+        def _lookup(live_only: bool) -> Optional[Order]:
+            query = select(Order).where(
+                Order.source_order_id == base_id,
+                Order.is_active.is_(True),
+            )
+            if live_only:
+                query = query.where(Order.status != OrderStatus.CANCELLED)
+            if store_id:
+                query = query.where(Order.store_id == store_id)
+            return session.exec(
+                query.order_by(Order.created_at.desc(), Order.id.desc())
+            ).first()
+
+        return _lookup(live_only=True) or _lookup(live_only=False)
 
     def find_parallel_cards_for_base(
         self,
