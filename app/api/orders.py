@@ -549,7 +549,7 @@ def validate_order(
         message = "; ".join(
             f"{'.'.join(str(p) for p in e['loc'][1:])}: {e['msg']}" for e in validation_errors
         )
-        raise _siteflow_error(message, "ValidationError", status.HTTP_422_UNPROCESSABLE_ENTITY)
+        raise _siteflow_error(message, "ValidationError", status.HTTP_422_UNPROCESSABLE_CONTENT)
 
     # Validation successful - VFS requires orderData at the top level.
     resp = OrderValidationResponse(orderData=request.orderData.model_dump())
@@ -1314,7 +1314,7 @@ def update_order(
                 elif qpmn_updated is False:
                     # Failure log already written by sync_order_address
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail="Address changed but QPMN update failed.",
                     )
                 else:
@@ -1349,7 +1349,7 @@ def update_order(
             # cancel the original on a partial payload we then can't rebuild from.
             if request.destination is None or request.orderData is None:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Content update requires both 'destination' and 'orderData' to recreate the order.",
                 )
 
@@ -1513,6 +1513,20 @@ def cancel_order(
                 "BadGateway",
                 502,
             )
+
+        # Once QPMN confirms the BASE card's cancellation, cascade to its
+        # not-yet-shipped parallel cards — same rules as the OMS cancel
+        # endpoint and the return flow (non-blocking; no VFS/OMS postback
+        # for the cards, return_rework email only).
+        if order.type == OrderType.BASE_CARD:
+            try:
+                order_service.cancel_parallel_cards_of_base(session, order, trigger="cancel")
+            except Exception as e:
+                logger.error(
+                    "[Orders] Parallel card cancel failed after base card "
+                    "cancel %s: %s",
+                    order.order_id, e,
+                )
 
         resp = CancelledOrderResponse(
             success=True,

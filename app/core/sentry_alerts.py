@@ -136,6 +136,16 @@ ALERTS: Dict[str, Dict[str, Dict[str, str]]] = {
             "failure_type": "qpmn_return_rejected",
             "message": "return_qpmn_order: QPMN returned success=false for order {order_id}: {body}",
         },
+        "PARALLEL_CARD_SKIP_SHIPPED": {
+            "level": SENTRY_LEVEL_WARNING,
+            "failure_type": "parallel_card_return_cancel_skipped",
+            "message": "cancel_parallel_cards_of_base: parallel card {order_id} of base {base_source_order_id} is in status '{status}' (past shipping) — skipped, manual handling required",
+        },
+        "PARALLEL_CARD_CANCEL_FAILED": {
+            "level": SENTRY_LEVEL_ERROR,
+            "failure_type": "parallel_card_return_cancel_failed",
+            "message": "cancel_parallel_cards_of_base: failed to cancel parallel card {order_id} of base {base_source_order_id}: {error}",
+        },
     },
     "shipping": {
         "NO_STORE_KEY": {
@@ -247,6 +257,11 @@ ALERTS: Dict[str, Dict[str, Dict[str, str]]] = {
             "level": SENTRY_LEVEL_ERROR,
             "failure_type": "qpmn_webhook_parallel_card_auto_cancel_failed",
             "message": "receive_order_status: failed to auto-cancel parallel card {order_id} (base card {base_order_id} is cancelled): {error}",
+        },
+        "PARALLEL_CARD_RETURN_AUTO_CANCEL_FAILED": {
+            "level": SENTRY_LEVEL_ERROR,
+            "failure_type": "qpmn_webhook_parallel_card_return_auto_cancel_failed",
+            "message": "receive_order_status: failed to auto-cancel parallel card {order_id} (base card {base_order_id} is in return flow '{base_status}'): {error}",
         },
     },
     "oms": {

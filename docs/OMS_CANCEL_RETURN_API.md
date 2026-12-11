@@ -215,10 +215,27 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 查單規則同取消 API（`cancelled` / 軟刪除的訂單不算 active）：同一 `sourceOrderId` 重送後，退貨直接落在新單上；若僅存在已 `cancelled` 的舊單，視為找不到 active 訂單 → 404。
 
 1. **僅 `shipped` 狀態可發起退貨**，其他狀態 → 409 Conflict（響應附當前狀態）
-2. 已是 `returning` / `returncompleted` → **冪等返回 200**（`message: "Order return already requested"`）
+2. 已是 `returning` / `returncompleted` → **冪等返回 200**（`message: "Order return already requested"`）；`returning` 時會順帶補償觸發平行卡取消（見下）
 3. 調用 QPMN return API（`POST {QPMN_OPEN_API_URL}/orders/{store_order_id}/returns`，Basic store_token 認證，規格見 [【topps接口文档】§3.5](【topps接口文档】-20261023.md)），OMS 請求體翻譯為 QPMN §3.5 形狀：`items[].id` + **`items[].qty`**（注意字段名是 `qty` 而非 `quantity`）、`reason`、`returnShipments[].trackingNumber/carrierName`
 4. QPMN 成功 → 訂單轉 `returning`，記錄 `order_return_requested` 日誌（含完整退貨 payload）併發 warning 級通知郵件
 5. QPMN 失敗 → 訂單保持 `shipped`，記錄 `qpmn_return_failed` 日誌，向 OMS 返回 404 NotFound
+6. QPMN 成功後觸發**平行卡聯動取消**（`cancel_parallel_cards_of_base`，見下）；取消 API（第 2 節）對母卡取消成功後同樣級聯觸發
+
+#### 平行卡聯動取消
+
+母單（base card）收到退貨申請——**無論整單退貨還是部分退貨**——或**取消申請經 QPMN 確認成功**（OMS/VFS 取消 API 與 QPMN 自身發起的取消 webhook `order_item_canceled` 均觸發；僅 `base_card` 類型；內容更新的取消+重建不觸發），其所有**未出貨**的活躍平行卡訂單（`type=parallel_card`，`source_order_id` 前綴為母單單號）都會被取消（統一入口 `cancel_parallel_cards_of_base`，`trigger` 區分 `return`/`cancel` 僅影響日誌與郵件措辭）：
+
+| 平行卡狀態 | 處理 |
+| --- | --- |
+| `received` ~ `validated` / `cooling_off` / `processing` | 調 QPMN order-cancel API（§3.3；未推送過 QPMN 的直接本地取消）→ 本地轉 `cancelled` |
+| `printready` / `printed` / `produced` | 調 QPMN shipment-cancel API（§3.4）→ 本地轉 `cancelled` |
+| `shipped` / `returning` / `returncompleted` | **跳過**（QPMN 取消 API 不支援出貨後訂單），記 `parallel_card_cancel_skipped` 日誌 + Sentry 告警，人工處理 |
+| 已 `cancelled` / `errored` / 軟刪除 | 查詢即排除，冪等 |
+
+- **非阻塞**：任一平行卡取消失敗（記 `parallel_card_cancel_failed` 日誌 + Sentry 告警）不影響母單退貨/取消請求的結果；OMS 退貨冪等分支（母單仍 `returning` 時重發退貨請求）會重新觸發補償
+- **後創建的平行卡**：若平行卡在母單已進入 `returning`/`returncompleted` 或已被取消**之後**才提交（錯過聯動觸發時點），QPMN `order_item_received` webhook 確認收貨後會自動補取消（`app/api/webhooks.py`，與母卡已 `cancelled` 的既有自動取消同一模式；取消方式與通知規則同上）
+- **通知**：平行卡取消不向 OMS/VFS 發送任何狀態 postback，僅向 `return_rework` 通知組（per-client `notification_config.return_rework` 的收件人）發送郵件（主題前綴 `[RETURN]`，正文說明觸發原因，並附琥珀色醒目提醒：**請聯繫 Topps 客服人員處理已收到的特殊卡包裹**）
+- 訂單級日誌 action：`parallel_card_cancelled_for_return`（退貨觸發成功）、`parallel_card_cancelled_for_base_cancel`（取消觸發成功）、`parallel_card_cancel_skipped`（跳過）、`parallel_card_cancel_failed`（失敗）
 
 #### 成功響應
 
@@ -259,8 +276,8 @@ OMS 狀態回推（API-002）詞彙同步新增 `returning` / `returncompleted`�
 ## 5. 審計與通知
 
 - 每個 OMS 入站請求寫一筆 `webhook_logs`（`direction=inbound`、`source="OMS"`、完整 payload + 處理結果 PROCESSED/FAILED），對齊 QPMN 入站 webhook 的記錄模式
-- 訂單級日誌：`oms_cancel_requested`（含取消原因）、`order_return_requested`（含完整退貨 payload）、`qpmn_return_failed`（QPMN 失敗詳情）
-- 狀態變更郵件通知復用現有 per-client notification_config 機制
+- 訂單級日誌：`oms_cancel_requested`（含取消原因）、`order_return_requested`（含完整退貨 payload）、`qpmn_return_failed`（QPMN 失敗詳情）、`parallel_card_cancelled_for_return` / `parallel_card_cancelled_for_base_cancel` / `parallel_card_cancel_skipped` / `parallel_card_cancel_failed`（母單退貨/取消觸發的平行卡取消）
+- 狀態變更郵件通知復用現有 per-client notification_config 機制；平行卡取消僅走 `return_rework` 通知組（無 OMS/VFS postback、無 level 郵件）
 
 ---
 

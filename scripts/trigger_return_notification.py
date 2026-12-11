@@ -12,6 +12,8 @@ Usage:
     python scripts/trigger_return_notification.py                          # newest SHIPPED order, returning
     python scripts/trigger_return_notification.py <order_id|sourceOrderId> # specified order, returning
     python scripts/trigger_return_notification.py <order> <to_status>      # e.g. returncompleted / produced / failed
+    python scripts/trigger_return_notification.py <order> parallel_card_cancel        # [RETURN] parallel-card cancel email (return_rework group)
+    python scripts/trigger_return_notification.py <order> parallel_card_cancel return # same, wording = base card return request
 
 Notes:
   * arg 2 = target status of the simulated transition (default "returning").
@@ -19,6 +21,13 @@ Notes:
     orders returning / returncompleted exercise the [RETURN] tag and the
     detailed return template (returncompleted switches the intro/subject
     to "Return Completed").
+  * "parallel_card_cancel" is a special mode (not a status): the order must
+    be a PARALLEL_CARD; it creates ONLY the return_rework category row —
+    exactly like the real cancel_parallel_cards_of_base flow (no level row,
+    no VFS/OMS postback). Arg 3 picks the wording: "cancel" (default) =
+    "base card X was cancelled.", "return" = "base card X received a return
+    request.". The subject prefix is [RETURN] (a parallel card's cancel is
+    after-sales mail).
   * Repeatable: each run appends new NotificationEmailLog rows; the order
     status is never modified. Simulating "returning" or "returncompleted"
     may additionally append a clearly-marked sample order_return_requested
@@ -55,8 +64,11 @@ from app.models.notification import (
 )
 from app.models.order import Order, OrderStatus, OrderType
 from app.models.shipment import OrderShipment
-from app.services.order import order_service
-from app.services.order_notifications import enqueue_status_change_email
+from app.services.order import order_service, parse_parallel_card_id
+from app.services.order_notifications import (
+    enqueue_return_rework_category_email,
+    enqueue_status_change_email,
+)
 from app.tasks.notifications import notify_order_status_email
 
 
@@ -108,16 +120,70 @@ def _print_client_config(session: Session, order: Order) -> None:
         )
 
 
+def _simulate_parallel_card_cancel(session: Session, order: Order, trigger: str) -> None:
+    """Create the return_rework category row for a parallel-card cancel —
+    exactly the row the real cancel_parallel_cards_of_base flow creates
+    (category row ONLY: no level row, no VFS/OMS postback) — and run the
+    email task synchronously. The order's status is never modified."""
+    if trigger not in ("cancel", "return"):
+        trigger = "cancel"
+    parsed = parse_parallel_card_id(order.source_order_id)
+    base_id = parsed[0] if parsed else order.source_order_id
+    cause = (
+        f"base card {base_id} was cancelled."
+        if trigger == "cancel"
+        else f"base card {base_id} received a return request."
+    )
+    message = f"Parallel card cancelled: {cause}"
+    level = status_notification_level(OrderStatus.CANCELLED)
+
+    print(
+        f"\nsimulated parallel card cancel (trigger={trigger}, "
+        f"level={level.value}): {message}"
+    )
+
+    dispatched: list = []
+    notify_order_status_email.delay = lambda **kw: dispatched.append(kw["log_id"])
+    log_id = enqueue_return_rework_category_email(
+        session, order, order.status, OrderStatus.CANCELLED, level, message,
+    )
+    if log_id is None:
+        print("No category row created (transition is email-muted).")
+        return
+
+    print(f"created NotificationEmailLog row {log_id}; running task synchronously...")
+    for lid in dispatched:
+        notify_order_status_email(log_id=lid)
+
+    print("\nresults:")
+    for row in session.exec(
+        select(NotificationEmailLog)
+        .where(NotificationEmailLog.id.in_(dispatched))
+        .order_by(NotificationEmailLog.id)
+    ).all():
+        print(
+            f"  log {row.id} [return_rework] to_status={row.to_status} "
+            f"level={row.level} -> {row.process_status.value}"
+        )
+        print(f"    recipients: {row.recipients}")
+        if row.details:
+            print(f"    details: {row.details}")
+
+
 def main() -> None:
     key = sys.argv[1] if len(sys.argv) > 1 else None
     to_status_raw = sys.argv[2] if len(sys.argv) > 2 else "returning"
     try:
         to_status = OrderStatus(to_status_raw)
     except ValueError:
-        valid = ", ".join(s.value for s in OrderStatus)
-        print(f"Unknown status '{to_status_raw}'. Valid: {valid}")
-        return
-
+        if to_status_raw != "parallel_card_cancel":
+            valid = ", ".join(s.value for s in OrderStatus)
+            print(
+                f"Unknown status '{to_status_raw}'. Valid: {valid} "
+                "(or the special mode 'parallel_card_cancel')"
+            )
+            return
+        to_status = None  # special mode, parsed below
     with Session(engine) as session:
         order = _load_order(session, key) if key else _load_default_order(session)
         if not order:
@@ -128,6 +194,19 @@ def main() -> None:
         print(f"  sourceOrderId: {order.source_order_id}")
         print(f"  type: {order.type.value}, status: {order.status.value}")
         _print_client_config(session, order)
+
+        if to_status is None:
+            if order.type != OrderType.PARALLEL_CARD:
+                print(
+                    f"\nparallel_card_cancel only applies to parallel cards; "
+                    f"order {order.order_id} is type '{order.type.value}'."
+                )
+                return
+            _simulate_parallel_card_cancel(
+                session, order, sys.argv[3] if len(sys.argv) > 3 else "cancel",
+            )
+            print("DIAG_DONE")
+            return
 
         level = status_notification_level(to_status)
         category = return_rework_notification_category(order, to_status)

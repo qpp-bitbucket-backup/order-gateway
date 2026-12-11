@@ -37,6 +37,15 @@ logger = logging.getLogger(__name__)
 # has no daylight saving, so a fixed offset is exact year-round.
 _BEIJING_TZ = timezone(timedelta(hours=8))
 
+# Action reminder carried on parallel-card cancel emails (return_rework
+# category rows with to_status=cancelled on a PARALLEL_CARD order): the
+# physical special cards are already with Topps, so the after-sales team
+# must coordinate with Topps customer service about the packages.
+_PARALLEL_CARD_CANCEL_REMINDER = (
+    "Please contact Topps customer service to handle the special card "
+    "packages that have already been received."
+)
+
 
 def _latest_return_request(order: Order) -> Optional[Dict[str, Any]]:
     """The return_request payload stored on the newest order_return_requested
@@ -471,12 +480,21 @@ def notify_order_status_email(log_id: int) -> bool:
                     OrderStatus.RETURN_COMPLETED.value,
                 )
             )
+            # A category row for a CANCELLED transition needs the order to
+            # pick the right subject prefix: [RETURN] for a parallel card
+            # cancelled by its base card's return request, [REWORK] for a
+            # rework order's own cancellation.
+            is_cancel_category_row = (
+                nlog.category == RETURN_REWORK_CATEGORY
+                and nlog.to_status == OrderStatus.CANCELLED.value
+            )
             store_id = nlog.store_id
             order = None
             need_order = bool(nlog.order_id) and (
                 not store_id
                 or nlog.to_status == OrderStatus.COOLING_OFF.value
                 or is_return_flow
+                or is_cancel_category_row
             )
             if need_order:
                 order = session.exec(
@@ -535,18 +553,24 @@ def notify_order_status_email(log_id: int) -> bool:
 
             # Type-based rows (return_rework) tag the subject so recipients
             # can filter after-sales mail: [RETURN] for return-flow
-            # transitions, [REWORK] for rework-order status changes. The
-            # severity level token is kept either way.
+            # transitions and return-triggered parallel-card cancels,
+            # [REWORK] for rework-order status changes. The severity level
+            # token is kept either way.
             subject_prefix = ""
             if nlog.category:
-                subject_prefix = (
-                    "[RETURN] "
-                    if nlog.to_status in (
-                        OrderStatus.RETURNING.value,
-                        OrderStatus.RETURN_COMPLETED.value,
+                if nlog.to_status in (
+                    OrderStatus.RETURNING.value,
+                    OrderStatus.RETURN_COMPLETED.value,
+                ):
+                    subject_prefix = "[RETURN] "
+                elif is_cancel_category_row:
+                    subject_prefix = (
+                        "[RETURN] "
+                        if order and order.type == OrderType.PARALLEL_CARD
+                        else "[REWORK] "
                     )
-                    else "[REWORK] "
-                )
+                else:
+                    subject_prefix = "[REWORK] "
 
             # Occurred-at shown in Beijing time (UTC+8): the ops/customer-
             # service recipients work in Asia/Shanghai, which has no DST, so
@@ -634,6 +658,13 @@ def notify_order_status_email(log_id: int) -> bool:
                         else None
                     ),
                     shipments=shipments,
+                    reminder=(
+                        _PARALLEL_CARD_CANCEL_REMINDER
+                        if is_cancel_category_row
+                        and order
+                        and order.type == OrderType.PARALLEL_CARD
+                        else ""
+                    ),
                 )
 
             failed = [
