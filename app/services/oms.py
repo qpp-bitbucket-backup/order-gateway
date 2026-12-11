@@ -339,9 +339,10 @@ class OMSService:
         OMS endpoint and decrypts the response.
 
         Args:
-            order: The order model instance (uses the VFS ``source_order_id``
-                as orderNo — for parallel cards the base-card prefix, the
-                same convention as ``fetch_order_addresses``;
+            order: The order model instance (OMS tracks statuses by the bare
+                order number with the parallel suffix intact — e.g. the
+                parallel card ``CN-db98038c-UAT...-2_S1305500`` is reported
+                as ``UAT...-2_S1305500`` via ``oms_notification_order_no``;
                 ``order.order_data["items"]`` is echoed as ``orderItems``).
             event_status: External status code (e.g. ``printed``, ``shipped``).
             status_desc: Human-readable status description (defaults to event_status).
@@ -356,13 +357,16 @@ class OMSService:
             logger.warning("[OMS] OMS_API_URL is not configured – skipping status update.")
             return {"success": False, "message": "OMS_API_URL not configured"}
 
-        # OMS keys orders by the bare OMS order number (never the gateway's
-        # internal order_id, nor the VFS-prefixed source_order_id): strip
-        # the VFS prefix and any parallel-card suffix via oms_order_no.
-        # Lazy import: services.order imports this module at load time.
-        from app.services.order import oms_order_no
+        # OMS keys statuses by the bare order number (never the gateway's
+        # internal order_id, nor the VFS-prefixed source_order_id) — strip
+        # the VFS store prefix; a PARALLEL CARD keeps its {version}_S{shipping}
+        # suffix (OMS tracks parallel-card statuses under the suffixed
+        # number, unlike address fetches which share the base's bare
+        # number). Lazy import: services.order imports this module at load
+        # time.
+        from app.services.order import oms_notification_order_no
 
-        order_no = oms_order_no(order.source_order_id)
+        order_no = oms_notification_order_no(order.source_order_id)
 
         # Return-completion pushes carry the return shipment OMS originally
         # submitted with its return request (order log entry

@@ -473,10 +473,11 @@ async def receive_order_status(
         return response
 
     # Parallel cards are still created and pushed to QPMN even when their
-    # base card is already cancelled (find_parallel_card_parent matches by
-    # source_order_id only, regardless of the base's status) — cancelling
-    # on arrival would skip QPMN ever seeing the item, so instead this waits
-    # for QPMN's order_item_received confirmation and auto-cancels then.
+    # base card is already cancelled (find_parallel_card_parent resolves
+    # the CURRENT base — live version first, soft-deleted rows invisible)
+    # — cancelling on arrival would skip QPMN ever seeing the item, so
+    # instead this waits for QPMN's order_item_received confirmation and
+    # auto-cancels then.
     if (
         effective_status == "order_item_received"
         and order.type == OrderType.PARALLEL_CARD
