@@ -17,6 +17,7 @@ from app.services.order import (
     OrderNotCancellableError,
     QPMNReturnError,
     _build_qpmn_return_payload,
+    oms_notification_order_no,
     oms_order_no,
     order_service,
     parse_parallel_card_id,
@@ -46,6 +47,34 @@ class TestOmsOrderNo:
     def test_none_and_empty_are_tolerated(self):
         assert oms_order_no(None) == ""
         assert oms_order_no("") == ""
+
+
+class TestOmsNotificationOrderNo:
+    """The OMS orderNo for STATUS notifications (API-002): the bare order
+    number with a PARALLEL CARD's suffix kept — OMS tracks parallel-card
+    statuses under the suffixed number, unlike address fetches which share
+    the base's bare number (oms_order_no)."""
+
+    def test_parallel_card_keeps_suffix(self):
+        assert oms_notification_order_no(
+            "CN-db98038c-UAT202612011140210001-2_S1305500"
+        ) == "UAT202612011140210001-2_S1305500"
+
+    def test_parallel_card_underscore_separator_kept(self):
+        assert oms_notification_order_no(
+            "CN-db98038c-UAT202612011140210001_3_S1305593"
+        ) == "UAT202612011140210001_3_S1305593"
+
+    def test_base_card_matches_oms_order_no(self):
+        # Non-parallel ids behave exactly like oms_order_no.
+        assert oms_notification_order_no(
+            "CN-db98038c-UAT202612011140210001"
+        ) == "UAT202612011140210001"
+        assert oms_notification_order_no("UAT202612011126220001") == "UAT202612011126220001"
+
+    def test_none_and_empty_are_tolerated(self):
+        assert oms_notification_order_no(None) == ""
+        assert oms_notification_order_no("") == ""
 
 
 class TestParseParallelCardId:
