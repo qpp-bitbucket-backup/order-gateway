@@ -508,6 +508,49 @@ async def receive_order_status(
                 session.add(inbound_log)
                 session.commit()
                 return response
+        elif base_card and base_card.status in (
+            OrderStatus.RETURNING, OrderStatus.RETURN_COMPLETED,
+        ):
+            # A parallel card created AFTER its base card entered the return
+            # flow (return request accepted / return completed) missed the
+            # return-request trigger in return_order — cancel it the same
+            # way here, once QPMN has confirmed receipt of the item.
+            # cancel_parallel_cards_of_base re-checks every active
+            # parallel card of the base (idempotent) and applies the
+            # return-flow notification rules: no VFS/OMS postback, only the
+            # return_rework notification-group email.
+            try:
+                order_service.cancel_parallel_cards_of_base(session, base_card)
+            except Exception as exc:
+                logger.error(
+                    "[Webhook] Auto-cancel failed for parallel card %s (base %s in return flow '%s'): %s",
+                    order.order_id, base_card.order_id, base_card.status.value, exc,
+                )
+                _capture_qpmn_alert(
+                    "PARALLEL_CARD_RETURN_AUTO_CANCEL_FAILED", order.order_id,
+                    base_order_id=base_card.order_id,
+                    base_status=base_card.status.value,
+                    error=str(exc),
+                )
+            else:
+                if order.status == OrderStatus.CANCELLED:
+                    response = WebhookResponse(
+                        success=True,
+                        message=(
+                            f"Parallel card auto-cancelled: base card "
+                            f"{base_card.source_order_id} is in the return flow "
+                            f"({base_card.status.value})"
+                        ),
+                    )
+                    inbound_log.process_status = WebhookProcessStatus.PROCESSED
+                    inbound_log.details = json.dumps(response.model_dump())
+                    inbound_log.updated_at = datetime.now(timezone.utc)
+                    session.add(inbound_log)
+                    session.commit()
+                    return response
+                # Not cancelled (per-card failure / skip already alerted
+                # inside cancel_parallel_cards_of_base) — fall through
+                # to the regular event handling.
 
     # OMS/VFS-initiated cancels already set this to CANCELLED; QPMN's echo
     # confirming it is a harmless duplicate transition. Cancel notification
@@ -581,6 +624,26 @@ async def receive_order_status(
     )
     session.add(order)
     session.commit()
+
+    # QPMN-initiated cancellation of a BASE card (order_item_canceled with
+    # no prior local cancel — the echo of an OMS/VFS-initiated cancel takes
+    # the "already cancelled" short-circuit above, where the endpoint has
+    # already cascaded): cascade to the base's not-yet-shipped parallel
+    # cards, same rules as the OMS/VFS cancel endpoints (non-blocking, no
+    # VFS/OMS postback for the cards, return_rework email only).
+    if new_status == OrderStatus.CANCELLED and order.type == OrderType.BASE_CARD:
+        try:
+            order_service.cancel_parallel_cards_of_base(session, order, trigger="cancel")
+        except Exception as exc:
+            logger.error(
+                "[Webhook] Parallel card cascade failed after QPMN-initiated "
+                "cancel of base card %s: %s",
+                order.order_id, exc,
+            )
+            _capture_qpmn_alert(
+                "PARALLEL_CARD_AUTO_CANCEL_FAILED", order.order_id,
+                base_order_id=order.order_id, error=str(exc),
+            )
 
     # Persist shipment tracking info for package_shipped events — a real,
     # queryable record instead of leaving it only inside webhook_logs.payload.

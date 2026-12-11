@@ -26,6 +26,7 @@ from app.services.client import client_service
 from app.services.address_mapping import get_state_code, to_iso_country_code
 from app.services.order_notifications import (
     enqueue_status_change_email,
+    enqueue_return_rework_category_email,
     record_status_change,
     status_notification_level,
 )
@@ -696,6 +697,43 @@ class OrderService:
         if store_id:
             query = query.where(Order.store_id == store_id)
         return session.exec(query).first()
+
+    def find_parallel_cards_for_base(
+        self,
+        session: Session,
+        base_source_order_id: str,
+        store_id: Optional[str] = None,
+    ) -> List[Order]:
+        """
+        Find the active parallel-card orders of a base card order.
+
+        The reverse lookup of ``find_parallel_card_parent``: a parallel
+        card's ``source_order_id`` starts with its base card's
+        ``source_order_id``, so candidates are narrowed by a prefix match
+        and then verified exactly via ``parse_parallel_card_id`` — the
+        regex is greedy, so a plain prefix match would also hit sibling
+        bases (``BASE2-1_S1`` has base ``BASE2``, not ``BASE``).
+
+        Only active (``is_active``), non-terminal orders are returned:
+        ``CANCELLED`` / ``ERRORED`` cards are excluded — a cancelled
+        parallel card needs no further action, and errored ones never
+        reached QPMN.
+        """
+        prefix = f"{base_source_order_id}%"
+        query = select(Order).where(
+            Order.type == OrderType.PARALLEL_CARD,
+            Order.source_order_id.like(prefix),
+            Order.status.not_in([OrderStatus.CANCELLED, OrderStatus.ERRORED]),
+            Order.is_active.is_(True),
+        )
+        if store_id:
+            query = query.where(Order.store_id == store_id)
+        candidates = session.exec(query).all()
+        return [
+            order for order in candidates
+            if (parsed := parse_parallel_card_id(order.source_order_id))
+            and parsed[0] == base_source_order_id
+        ]
 
     def create_order(
         self,
@@ -1844,6 +1882,26 @@ class OrderService:
                 shipments=None,
             )
 
+            # --- 2. Cancel the base card's parallel cards ---
+            # Full AND partial returns both cancel every active parallel
+            # card (they ship in the base card's package). Non-blocking:
+            # cancel_parallel_cards_of_base swallows per-card failures
+            # into logs + Sentry alerts, and the OMS endpoint's idempotent
+            # branch re-triggers it on retried return requests.
+            try:
+                self.cancel_parallel_cards_of_base(session, order)
+            except Exception as exc:
+                logger.error(
+                    "[OrderService] Parallel card cancel failed for base card "
+                    "return %s: %s",
+                    order.order_id, exc,
+                )
+                _capture_return_alert(
+                    "PARALLEL_CARD_CANCEL_FAILED", order.order_id,
+                    base_source_order_id=order.source_order_id,
+                    error=str(exc),
+                )
+
             logger.info("[OrderService] Return requested for order %s", order.order_id)
             return order
 
@@ -1877,6 +1935,129 @@ class OrderService:
             status_code=qpmn_status_code,
             error=error_detail,
         )
+
+    def cancel_parallel_cards_of_base(
+        self,
+        session: Session,
+        base_order: Order,
+        trigger: str = "return",
+    ) -> List[Order]:
+        """
+        Cancel the base card's active parallel cards.
+
+        Two triggers share this path — a base card whose return request was
+        accepted by QPMN (``trigger="return"``, from ``return_order``) and a
+        base card whose cancellation was confirmed by QPMN
+        (``trigger="cancel"``, from the OMS/VFS cancel endpoints). In both
+        cases the parallel cards ride the same physical package, so every
+        not-yet-shipped active parallel card is closed out:
+
+        * cards past shipping (SHIPPED / RETURNING / RETURN_COMPLETED) are
+          skipped with a Sentry alert for manual handling — QPMN's cancel
+          APIs only cover pre-shipping orders;
+        * cards already CANCELLED are excluded by the lookup (idempotent
+          re-trigger from the OMS return endpoint's early-return branch and
+          the webhook's order_item_received auto-cancel);
+        * anything earlier goes through the QPMN order-cancel (§3.3) or
+          shipment-cancel (§3.4) API, mirroring ``cancel_order`` — but
+          deliberately NOT via ``cancel_order`` itself: no VFS/OMS postback
+          is sent and no level-based email is dispatched; only the
+          ``return_rework`` notification group is emailed
+          (``enqueue_return_rework_category_email``).
+
+        Late-arriving parallel cards (created after the base entered the
+        return flow / was cancelled) are still caught by the webhook's
+        order_item_received auto-cancel (app/api/webhooks.py).
+
+        Failures never propagate: each card is handled independently, with
+        its failure recorded in ``order.logs`` plus a Sentry alert, and the
+        base card's own flow stays untouched.
+
+        Returns the parallel cards that were transitioned to CANCELLED.
+        """
+        if trigger not in ("return", "cancel"):
+            raise ValueError(f"Unknown parallel-card cancel trigger: {trigger!r}")
+        if trigger == "cancel":
+            cancel_action = "parallel_card_cancelled_for_base_cancel"
+            cause = f"base card {base_order.source_order_id} was cancelled."
+        else:
+            cancel_action = "parallel_card_cancelled_for_return"
+            cause = f"base card {base_order.source_order_id} received a return request."
+
+        parallel_cards = self.find_parallel_cards_for_base(
+            session, base_order.source_order_id, store_id=base_order.store_id,
+        )
+        cancelled: List[Order] = []
+        for card in parallel_cards:
+            if card.status in NON_CANCELLABLE_STATUSES:
+                # Past shipping (CANCELLED was already excluded by the
+                # lookup) — QPMN cannot cancel it; flag for manual handling.
+                self.append_log(
+                    card, "parallel_card_cancel_skipped",
+                    f"Parallel card cannot be cancelled for base card "
+                    f"{base_order.source_order_id}: status '{card.status.value}' "
+                    f"is past shipping.",
+                )
+                session.add(card)
+                session.commit()
+                session.refresh(card)
+                _capture_return_alert(
+                    "PARALLEL_CARD_SKIP_SHIPPED", card.order_id,
+                    base_source_order_id=base_order.source_order_id,
+                    status=card.status.value,
+                )
+                continue
+
+            # --- 1. Call the appropriate QPMN cancel API (as in cancel_order) ---
+            if card.status in SHIPMENT_CANCELLABLE_STATUSES:
+                qpmn_result = self.cancel_qpmn_shipment(card)
+            else:
+                qpmn_result = self.cancel_qpmn_order(card)
+
+            if qpmn_result.get("success"):
+                # --- QPMN confirmed cancellation ---
+                cancel_msg = f"Parallel card cancelled: {cause}"
+                from_status, level = record_status_change(
+                    card, OrderStatus.CANCELLED,
+                    cancel_action, cancel_msg,
+                    extra={"base_order_id": base_order.order_id},
+                )
+                session.add(card)
+                session.commit()
+                session.refresh(card)
+                # Notify the return_rework group only — no VFS/OMS postback,
+                # no level-based email (see enqueue_return_rework_category_email).
+                enqueue_return_rework_category_email(
+                    session, card, from_status, OrderStatus.CANCELLED,
+                    level, cancel_msg,
+                )
+                cancelled.append(card)
+                logger.info(
+                    "[OrderService] Parallel card %s cancelled for base card %s (trigger=%s)",
+                    card.order_id, base_order.source_order_id, trigger,
+                )
+            else:
+                # --- QPMN cancel failed: non-blocking for the base flow ---
+                error_detail = qpmn_result.get("error", "Unknown error")
+                self.append_log(
+                    card, "parallel_card_cancel_failed",
+                    f"Parallel card cancel failed for base card "
+                    f"{base_order.source_order_id}: {error_detail}.",
+                    extra={
+                        "status_code": qpmn_result.get("status_code"),
+                        "error": error_detail,
+                        "response": qpmn_result.get("data"),
+                    },
+                )
+                session.add(card)
+                session.commit()
+                session.refresh(card)
+                _capture_return_alert(
+                    "PARALLEL_CARD_CANCEL_FAILED", card.order_id,
+                    base_source_order_id=base_order.source_order_id,
+                    error=error_detail,
+                )
+        return cancelled
 
     # ------------------------------------------------------------------
     # Address sync (OMS fetch → compare → QPMN update)

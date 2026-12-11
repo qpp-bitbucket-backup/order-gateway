@@ -389,7 +389,7 @@ def platform_update_client_secret(
 
     if len(request.secret) < 32:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="New secret must be at least 32 characters long",
         )
 
@@ -446,12 +446,12 @@ def platform_update_client_oms_credentials(
 
     if request.rotate and (request.oms_token is not None or request.oms_secret is not None):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Provide explicit oms_token/oms_secret or rotate=true, not both",
         )
     if not request.rotate and request.oms_token is None and request.oms_secret is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Nothing to update: provide oms_token and/or oms_secret, or set rotate=true",
         )
 
