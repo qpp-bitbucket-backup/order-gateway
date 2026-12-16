@@ -7,6 +7,7 @@ Creation Response ``_id`` == Order Status Response ``orderId``). It is NOT
 any sourceOrderId form (raw or normalized) — those are VFS's own
 submission vocabulary.
 """
+import json
 from unittest.mock import MagicMock, patch
 
 from app.models.order import Order, OrderStatus
@@ -146,6 +147,43 @@ class TestPostbackPayloadOrderId:
         assert result["success"] is True
         assert result["status_code"] == 200
         assert result["response"] == "OK"
+
+    def test_body_status_verdict_200_is_delivered(self):
+        # The dedicated VFS webhook endpoint (triggerShipmentShipped.php)
+        # answers {"status": <code>, "class": "alert-*", "message": ...}
+        # with no "success" envelope — a 2xx body status means delivered.
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        body = {
+            "status": 200,
+            "class": "alert-info",
+            "message": "Shipment (398f963f-997c-4740-af91-59e23a5cb45a) updated successfully.",
+        }
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = json.dumps(body)
+        resp.json.return_value = body
+        result, _ = self._capture_post(order, "shipped", resp=resp)
+
+        assert result["success"] is True
+        assert result["status_code"] == 200
+        assert result["response"] == body
+
+    def test_body_status_verdict_non_2xx_is_failure(self):
+        order = _order(order_id="6a7b481e9d554ec5d53d63f6")
+        body = {
+            "status": 400,
+            "class": "alert-danger",
+            "message": "Shipment not found",
+        }
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = json.dumps(body)
+        resp.json.return_value = body
+        result, _ = self._capture_post(order, "shipped", resp=resp)
+
+        assert result["success"] is False
+        assert result["message"] == "Shipment not found"
+        assert result["response"] == body
 
     def test_missing_postback_address_skips_send(self):
         order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
