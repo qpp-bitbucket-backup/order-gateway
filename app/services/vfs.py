@@ -167,47 +167,69 @@ class VFSService:
             body = response.json()
         except ValueError:
             body = None
-        if not isinstance(body, dict):
-            # HTTP 200 without the JSON success envelope (e.g. the test
-            # endpoint replies with an empty body or plain text): the
-            # transport-level POST was accepted — treat it as delivered
-            # rather than crashing into Celery retries (retrying cannot
-            # produce a body the endpoint never sends). The raw text rides
-            # on the result for the audit trail.
-            raw_body = (response.text or "").strip()
-            logger.warning(
-                "[VFS] Postback returned HTTP 200 with a non-JSON body for order %s: %r",
-                order.source_order_id,
-                raw_body[:200],
-            )
+
+        if isinstance(body, dict):
+            # Determine the body's verdict. The documented envelope is
+            # {"success": bool, "errorMsg": ...}; the dedicated VFS webhook
+            # endpoint (e.g. triggerShipmentShipped.php) instead answers
+            # {"status": <code>, "class": "alert-*", "message": ...} with no
+            # "success" key — there a 2xx body status means delivered.
+            if "success" in body:
+                delivered = bool(body.get("success"))
+                failure_message = body.get("errorMsg", "VFS returned success=false")
+            elif "status" in body:
+                try:
+                    body_status = int(body["status"])
+                except (TypeError, ValueError):
+                    body_status = None
+                delivered = body_status is not None and 200 <= body_status < 300
+                failure_message = str(
+                    body.get("message") or f"VFS returned body status {body.get('status')!r}"
+                )
+            else:
+                delivered = False
+                failure_message = "VFS returned a body without a success/status verdict"
+
+            if not delivered:
+                logger.warning(
+                    "[VFS] Postback body signalled failure for order %s: %s",
+                    order.source_order_id,
+                    body,
+                )
+                return {
+                    "success": False,
+                    "message": failure_message,
+                    "error_code": body.get("errorCode"),
+                    "status_code": response.status_code,
+                    "response": body,
+                    "request_headers": request_headers,
+                    "request_payload": payload,
+                }
+
+            logger.info("[VFS] Postback delivered for order %s", order.source_order_id)
             return {
                 "success": True,
-                "status_code": response.status_code,
-                "response": raw_body or None,
-                "request_headers": request_headers,
-                "request_payload": payload,
-            }
-        if not body.get("success"):
-            logger.warning(
-                "[VFS] Postback returned success=false for order %s: %s",
-                order.source_order_id,
-                body,
-            )
-            return {
-                "success": False,
-                "message": body.get("errorMsg", "VFS returned success=false"),
-                "error_code": body.get("errorCode"),
                 "status_code": response.status_code,
                 "response": body,
                 "request_headers": request_headers,
                 "request_payload": payload,
             }
 
-        logger.info("[VFS] Postback delivered for order %s", order.source_order_id)
+        # HTTP 200 without a JSON object body (empty / plain text / array):
+        # the transport-level POST was accepted — treat it as delivered
+        # rather than crashing into Celery retries (retrying cannot
+        # produce a body the endpoint never sends). The raw text rides
+        # on the result for the audit trail.
+        raw_body = (response.text or "").strip()
+        logger.warning(
+            "[VFS] Postback returned HTTP 200 with a non-JSON body for order %s: %r",
+            order.source_order_id,
+            raw_body[:200],
+        )
         return {
             "success": True,
             "status_code": response.status_code,
-            "response": body,
+            "response": raw_body or None,
             "request_headers": request_headers,
             "request_payload": payload,
         }
