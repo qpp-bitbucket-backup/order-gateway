@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from pydantic import ValidationError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Session, select
 
@@ -388,15 +389,44 @@ async def receive_order_status(
         _capture_qpmn_alert("UNMAPPED_EVENT_TYPE", event_type=effective_status)
         return response
 
-    if is_shipped_event:
-        event = QpmnPackageShippedEvent.model_validate(raw_payload)
-        shipments_data = [event.model_dump()]
-    elif is_return_completed_event:
-        event = QpmnReturnCompletedEvent.model_validate(raw_payload)
-        shipments_data = None
-    else:
-        event = QpmnOrderItemEvent.model_validate(raw_payload)
-        shipments_data = [s.model_dump() for s in event.shipments] if event.shipments else None
+    # Parse the body per event type. A malformed body (wrong field types /
+    # missing required fields) previously escaped as a bare 500 — answer
+    # with the endpoint's success=false convention plus the field-level
+    # validation details so the sender (or a manual test) sees the exact
+    # problem; the raw payload stays in the inbound log for the audit trail.
+    try:
+        if is_shipped_event:
+            event = QpmnPackageShippedEvent.model_validate(raw_payload)
+            shipments_data = [event.model_dump()]
+        elif is_return_completed_event:
+            event = QpmnReturnCompletedEvent.model_validate(raw_payload)
+            shipments_data = None
+        else:
+            event = QpmnOrderItemEvent.model_validate(raw_payload)
+            shipments_data = [s.model_dump() for s in event.shipments] if event.shipments else None
+    except ValidationError as exc:
+        error_summary = "; ".join(
+            f"{'.'.join(str(loc) for loc in err.get('loc') or [])}: {err.get('msg', 'invalid')}"
+            for err in exc.errors(include_url=False)
+        )
+        response = WebhookResponse(
+            success=False,
+            message=f"Payload validation failed ({x_qpmn_event_type}): {error_summary}"[:1000],
+        )
+        inbound_log.process_status = WebhookProcessStatus.FAILED
+        inbound_log.details = json.dumps(response.model_dump())
+        inbound_log.updated_at = datetime.now(timezone.utc)
+        session.add(inbound_log)
+        session.commit()
+        logger.warning(
+            "[Webhook] Payload validation failed for '%s' event (order %s): %s",
+            x_qpmn_event_type, order_id_value, error_summary,
+        )
+        _capture_qpmn_alert(
+            "INVALID_PAYLOAD", order_id=str(order_id_value) if order_id_value is not None else None,
+            event_type=x_qpmn_event_type, error=error_summary,
+        )
+        return response
 
     if not order_id_value:
         inbound_log.process_status = WebhookProcessStatus.FAILED

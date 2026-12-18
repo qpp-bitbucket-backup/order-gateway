@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 
 
@@ -54,14 +54,25 @@ class QpmnPackageShippedEvent(QpmnWebhookShipment):
 
 
 class QpmnReturnItem(BaseModel):
-    """Per-item quantity within a return (QPMN webhook spec §5.4.3/§6.7)."""
+    """Per-item quantity within a return (QPMN webhook spec §5.4.3/§6.7).
+
+    QPMN's field table says ``items[].id`` is a String, but its own JSON
+    example sends it unquoted as a number — tolerate both (numbers are
+    coerced to strings; Pydantic v2 never coerces int->str by itself)."""
+
+    model_config = ConfigDict(coerce_numbers_to_str=True)
 
     id: str = Field(..., description="Store retail order item id")
     qty: int = Field(..., description="Quantity returned")
 
 
 class QpmnReturnShipment(BaseModel):
-    """Return shipment logistics info (QPMN webhook spec §5.4.3/§6.7)."""
+    """Return shipment logistics info (QPMN webhook spec §5.4.3/§6.7).
+
+    The spec table types ``trackingNumber`` as a number while the example
+    sends a string — tolerate both via number->str coercion."""
+
+    model_config = ConfigDict(coerce_numbers_to_str=True)
 
     trackingNumber: Optional[str] = Field(None, description="Tracking number")
     carrierCode: Optional[str] = Field(None, description="Carrier code")

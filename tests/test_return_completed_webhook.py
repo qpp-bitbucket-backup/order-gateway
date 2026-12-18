@@ -129,3 +129,70 @@ class TestReturnCompletedWebhook:
         assert order.status == OrderStatus.SHIPPED
         mock_oms.delay.assert_not_called()
         mock_vfs.delay.assert_not_called()
+
+    def test_numeric_item_id_accepted(self, client_session):
+        """QPMN's own doc example sends items[].id unquoted as a NUMBER
+        (field table says String) — the schema coerces numbers to strings
+        instead of failing validation."""
+        client, session, mock_oms, mock_vfs = client_session
+
+        payload = {
+            "orderId": int(STORE_ORDER_ID),
+            "returnOrder": {
+                "id": 123,
+                "returnType": "REJECTION",
+                "reason": "damaged in transit",
+                "items": [{"id": 321, "qty": 1}],
+                "returnShipments": [{"trackingNumber": "SF1234567890", "carrierCode": "SF", "carrierName": "顺丰速运"}],
+            },
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "x-qpmn-event-type": "order_return_completed",
+            "x-qpmn-event-id": "evt-rc-3",
+            "x-qpmn-hmac-sha256": _sign(body),
+        }
+        resp = client.post("/api/webhook/qpmn/order-status", content=body, headers=headers)
+
+        assert resp.status_code == 200
+        assert resp.json()["success"] is True
+
+        session.expire_all()
+        order = session.exec(select(Order).where(Order.order_id == "order-rt")).first()
+        assert order.status == OrderStatus.RETURN_COMPLETED
+
+    def test_malformed_payload_returns_readable_failure(self, client_session):
+        """A body that fails schema validation answers with success=false
+        plus the field-level details (previously a bare 500)."""
+        client, session, mock_oms, mock_vfs = client_session
+
+        payload = {"orderId": int(STORE_ORDER_ID)}  # returnOrder missing
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "x-qpmn-event-type": "order_return_completed",
+            "x-qpmn-event-id": "evt-rc-4",
+            "x-qpmn-hmac-sha256": _sign(body),
+        }
+        resp = client.post("/api/webhook/qpmn/order-status", content=body, headers=headers)
+
+        assert resp.status_code == 200
+        body_json = resp.json()
+        assert body_json["success"] is False
+        assert "Payload validation failed" in body_json["message"]
+        assert "returnOrder" in body_json["message"]
+
+        # The order stays untouched and the inbound log records the failure.
+        session.expire_all()
+        order = session.exec(select(Order).where(Order.order_id == "order-rt")).first()
+        assert order.status == OrderStatus.RETURNING
+        mock_oms.delay.assert_not_called()
+
+        inbound = session.exec(
+            select(WebhookLog).where(
+                WebhookLog.event_id == "evt-rc-4",
+                WebhookLog.direction == WebhookDirection.INBOUND,
+            )
+        ).first()
+        assert inbound.process_status == WebhookProcessStatus.FAILED

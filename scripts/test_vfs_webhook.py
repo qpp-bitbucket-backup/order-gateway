@@ -11,9 +11,11 @@ internal ``order.order_id`` UUID (see `_vfs_order_id`):
   * no Celery worker, no WebhookLog rows, no order status change — the
     real VFS endpoint receives the exact production payload shape;
   * generic body `{"orderId": <order_id>, "status": ...}` for every status;
-    `shipped` gets the dedicated body with a clearly-marked SAMPLE shipment
-    (tracking fields are read from the QPMN package_shipped event shape,
-    which a manual test does not have).
+    `shipped` gets the dedicated body — orderId / shippedDate / status, NO
+    logistics (trackingNumber/trackingUrl are always empty and carrier is
+    omitted per the VFS contract) — with a clearly-marked SAMPLE shipDate
+    (the real one comes from the QPMN package_shipped event, which a
+    manual test does not have).
 
 A CUSTOM payload can be supplied as arg 3 — either a path to a JSON file
 or inline JSON text. It is sent verbatim (the standard body is skipped)
@@ -169,18 +171,14 @@ def main() -> None:
             custom_payload = _parse_custom_payload(
                 sys.argv[3], _vfs_order_id(order), event_status.value,
             )
-        # The shipped body's tracking fields come from the QPMN
-        # package_shipped event; a manual test has none — inject a
-        # clearly-marked sample so the full shipped shape is exercised.
+        # The shipped body's shipDate comes from the QPMN package_shipped
+        # event; a manual test has none — inject a clearly-marked sample.
+        # (The builder keeps only shipDate: tracking fields are always empty
+        # and carrier omitted per the no-logistics rule.)
         shipments = None
         if custom_payload is None and event_status == OrderStatus.SHIPPED:
-            shipments = [{
-                "shipDate": int(datetime.now(timezone.utc).timestamp() * 1000),
-                "trackingNumber": "TRACK-LOCAL-0001",
-                "trackingUrl": "https://track.example/TRACK-LOCAL-0001",
-                "company": "SampleCarrier",
-            }]
-            print("-> injected a SAMPLE shipment for the shipped payload shape")
+            shipments = [{"shipDate": int(datetime.now(timezone.utc).timestamp() * 1000)}]
+            print("-> injected a SAMPLE shipDate for the shipped payload shape")
 
         # Build the exact body send_status_postback will POST (same builder,
         # same inputs) so the request body is printed on EVERY outcome —

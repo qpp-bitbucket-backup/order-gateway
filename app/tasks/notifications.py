@@ -20,7 +20,7 @@ from app.models.notification import (
 )
 from app.models.order import Order, OrderStatus, OrderType
 from app.models.shipment import OrderShipment
-from app.models.webhook_log import WebhookLog, WebhookProcessStatus
+from app.models.webhook_log import WebhookDirection, WebhookLog, WebhookProcessStatus
 from app.services.email import email_service
 from app.services.email_templates import (
     render_order_status_email,
@@ -95,6 +95,60 @@ def _capture_notify_alert(channel: str, alert_key: str, order_id: Optional[str] 
     )
 
 
+# Per-item QPMN events: one outbound notification per line item is
+# legitimate (the dedup key gains store_order_item_id for these), so
+# repeats of the SAME item are skipped while other items still deliver.
+_MULTI_ITEM_EVENT_STATUSES = {"order_item_audited", "order_item_produced"}
+
+
+def _skip_duplicate_outbound(session: Session, log: WebhookLog, source: str) -> bool:
+    """Outbound dedup (business rule): for one order, each channel (OMS /
+    VFS) receives any given event at most ONCE — once an earlier outbound
+    row with the same (source, order_id, event_status) is ``processed``,
+    later duplicates (repeated QPMN events, manual re-triggers) are
+    ``skipped`` instead of re-sent.
+
+    ``order_item_audited`` / ``order_item_produced`` fire once per QPMN
+    line item — for those the dedup key additionally matches
+    ``store_order_item_id``, so every item's event is delivered exactly
+    once and only repeats of the SAME item are skipped.
+
+    Only ``processed`` rows block: a failed or still-retrying send never
+    suppresses a later attempt (the Celery retry path re-enters with the
+    same log row, which is not ``processed``). The cancel-notification
+    redelivery logic only re-sends to channels that were never notified,
+    so it stays consistent with this filter.
+
+    Marks the current log ``skipped`` and returns True when a duplicate is
+    found; returns False (untouched) otherwise."""
+    query = select(WebhookLog).where(
+        WebhookLog.direction == WebhookDirection.OUTBOUND,
+        WebhookLog.source == source,
+        WebhookLog.order_id == log.order_id,
+        WebhookLog.event_status == log.event_status,
+        WebhookLog.process_status == WebhookProcessStatus.PROCESSED,
+    )
+    if log.event_status in _MULTI_ITEM_EVENT_STATUSES:
+        query = query.where(WebhookLog.store_order_item_id == log.store_order_item_id)
+    duplicate_of = session.exec(query).first()
+    if not duplicate_of:
+        return False
+    log.process_status = WebhookProcessStatus.SKIPPED
+    log.details = (
+        f"Duplicate outbound event '{log.event_status}' for order "
+        f"{log.order_id}: already delivered (log {duplicate_of.id})"
+    )
+    log.updated_at = datetime.now(timezone.utc)
+    session.add(log)
+    session.commit()
+    logger.info(
+        "[Celery] %s notify skipped for order %s: event '%s' already "
+        "delivered (log %s)",
+        source, log.order_id, log.event_status, duplicate_of.id,
+    )
+    return True
+
+
 @celery_app.task(
     name="tasks.notifications.notify_oms",
     queue=QUEUE_ORDER_NOTIFYING,
@@ -107,6 +161,10 @@ def notify_oms(
 ) -> bool:
     """
     Notify OMS of an order status update via API-002 (HUB4 transport).
+
+    Duplicate suppression: once the same (order, OMS channel, event) has
+    been delivered successfully, later identical outbound rows are marked
+    ``skipped`` (see ``_skip_duplicate_outbound``).
 
     Success → mark the outbound log ``processed``.
     4xx / business error → mark ``failed`` (no retry).
@@ -158,6 +216,11 @@ def notify_oms(
                 session.add(log)
                 session.commit()
                 logger.info("[Celery] OMS notify skipped for rework order %s", order_id)
+                return True
+
+            # One delivery per (order, channel, event) — later duplicates
+            # are skipped (see _skip_duplicate_outbound).
+            if _skip_duplicate_outbound(session, log, "OMS"):
                 return True
 
             result = oms_service.update_order_status(
@@ -259,6 +322,10 @@ def notify_vfs(
     """
     Notify VFS of an order status update via the postback webhook.
 
+    Duplicate suppression: once the same (order, VFS channel, event) has
+    been delivered successfully, later identical outbound rows are marked
+    ``skipped`` (see ``_skip_duplicate_outbound``).
+
     Success → mark the outbound log ``processed``.
     4xx / business error → mark ``failed`` (no retry).
     5xx / network error → exponential backoff retry, up to
@@ -309,6 +376,11 @@ def notify_vfs(
                 session.add(log)
                 session.commit()
                 logger.info("[Celery] VFS notify skipped for rework order %s", order_id)
+                return True
+
+            # One delivery per (order, channel, event) — later duplicates
+            # are skipped (see _skip_duplicate_outbound).
+            if _skip_duplicate_outbound(session, log, "VFS"):
                 return True
 
             result = vfs_service.send_status_postback(
