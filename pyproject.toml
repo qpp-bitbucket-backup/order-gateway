@@ -9,6 +9,12 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
+# Bare `pytest` runs collect tests/ only — the diagnostic tools in
+# scripts/ (test_vfs_webhook.py etc.) match the test_*.py pattern but are
+# CLI scripts, not tests: module-level sys.exit() in test_sentry_connection
+# crashed collection. Explicit paths (`pytest scripts/...`) still work.
+testpaths = ["tests"]
+norecursedirs = ["scripts", "venv", ".venv", "node_modules"]
 filterwarnings = [
     # starlette 1.3's TestClient prefers httpx2 at import time; the project's
     # runtime HTTP stack stays on httpx (8 modules import it directly), so this
