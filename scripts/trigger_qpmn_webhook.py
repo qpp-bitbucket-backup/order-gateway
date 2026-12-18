@@ -18,8 +18,9 @@ endpoint (the same production path QPMN itself hits):
 * Any single event type works too (order_item_received / order_item_audited
   / order_item_produced / order_item_failed / order_item_canceled /
   package_shipped / order_return_completed). Item events target the FIRST
-  captured item by default; pass a specific item id as the 4th argument to
-  override.
+  captured line item by default; pass a specific line item as the 3rd
+  argument — either its QPMN line item id OR its 1-based sequence number
+  (1, 2, 3 …) in the captured order.
 
 The order's CURRENT status is printed first — the gateway validates state
 transitions, so pick an order in a suitable starting state (the ``all``
@@ -28,11 +29,13 @@ first captured item id is used, so the aggregate PRODUCED step may not
 complete (shipped still lands).
 
 Usage:
-    python scripts/trigger_qpmn_webhook.py <order_id|sourceOrderId|store_order_id> [event|all] [gateway_url] [item_id]
+    python scripts/trigger_qpmn_webhook.py <order_id|sourceOrderId|store_order_id> [event|all] [item|gateway_url] [gateway_url]
         event        default "all" (per-item audited→produced + shipped)
-        gateway_url  default http://localhost:8000
-        item_id      (single item events only) target a specific line item;
-                     default = first captured item id
+        item         line item id OR 1-based sequence number (1, 2, 3 …);
+                     single item events only, default = first captured item
+        gateway_url  default http://localhost:8000; recognized automatically
+                     when it starts with http(s)://, so both argument orders
+                     (item then URL, or URL then item) work
 """
 import hashlib
 import hmac
@@ -171,14 +174,15 @@ def main() -> None:
     if len(sys.argv) < 2:
         print(
             "Usage: python scripts/trigger_qpmn_webhook.py "
-            "<order_id|sourceOrderId|store_order_id> [event|all] [gateway_url] [item_id]\n"
+            "<order_id|sourceOrderId|store_order_id> [event|all] [item|gateway_url] [gateway_url]\n"
             f"  event        default 'all' = per-item "
             f"{'>'.join(PRODUCTION_SEQUENCE[:-1])} for EVERY captured item, "
             "then shipped once\n"
             f"               or one single event: {', '.join(sorted(VALID_EVENTS))}\n"
-            f"  gateway_url  default {DEFAULT_GATEWAY}\n"
-            "  item_id      (single item events) target a specific line item, "
-            "default = first captured item id"
+            "  item         line item id OR 1-based sequence number (1, 2, 3 …) "
+            "— single item events, default = first captured item\n"
+            f"  gateway_url  default {DEFAULT_GATEWAY}; auto-detected when it "
+            "starts with http(s):// (both argument orders work)"
         )
         return
     key = sys.argv[1]
@@ -189,7 +193,18 @@ def main() -> None:
             f"sequence) or {', '.join(sorted(VALID_EVENTS))}"
         )
         return
-    gateway = sys.argv[3] if len(sys.argv) > 3 else DEFAULT_GATEWAY
+
+    # Arg 3 doubles as the item selector OR the gateway URL (http…), so an
+    # item can be passed without spelling out the default gateway; arg 4
+    # takes the other role.
+    raw_arg3 = sys.argv[3] if len(sys.argv) > 3 else None
+    raw_arg4 = sys.argv[4] if len(sys.argv) > 4 else None
+    if raw_arg3 and raw_arg3.lower().startswith(("http://", "https://")):
+        gateway = raw_arg3
+        item_arg = raw_arg4
+    else:
+        item_arg = raw_arg3
+        gateway = raw_arg4 or DEFAULT_GATEWAY
     webhook_url = f"{gateway.rstrip('/')}/api/webhook/qpmn/order-status"
 
     with Session(engine) as session:
@@ -232,16 +247,26 @@ def main() -> None:
         print(f"  gateway: {webhook_url}")
 
         # Item targeting: 'all' covers EVERY captured line item; a single
-        # item event targets the first (or the id passed as arg 4).
+        # item event targets the first (or the arg-3 selector: exact line
+        # item id, or a 1-based sequence number into the captured list).
         item_ids = list(order.store_order_item_ids or [])
-        item_selector = sys.argv[4] if len(sys.argv) > 4 else None
-        if item_selector:
-            if item_ids and item_selector not in item_ids:
+        if item_arg:
+            if item_ids and item_arg in item_ids:
+                item_ids = [item_arg]
+            elif (
+                item_arg.isdigit() and item_ids
+                and 1 <= int(item_arg) <= len(item_ids)
+            ):
+                resolved = item_ids[int(item_arg) - 1]
+                print(f"-> item arg '{item_arg}' is a 1-based sequence → line item {resolved}")
+                item_ids = [resolved]
+            else:
                 print(
-                    f"-> item '{item_selector}' not among the captured ids "
-                    f"{item_ids}; pushing anyway (QPMN keys items by id)."
+                    f"-> item arg '{item_arg}' matches no captured line item id "
+                    f"{item_ids} and is not a sequence in 1..{len(item_ids)}; "
+                    "pushing anyway (QPMN keys items by id)."
                 )
-            item_ids = [item_selector]
+                item_ids = [item_arg]
         elif not item_ids:
             item_ids = ["item-sample-1"]
 
@@ -255,18 +280,19 @@ def main() -> None:
                 + [("package_shipped", item_ids[0])]
             )
         else:
-            if event_arg in ITEM_EVENTS and len(item_ids) > 1:
+            if event_arg in ITEM_EVENTS and len(item_ids) > 1 and not item_arg:
                 print(
                     f"-> order has {len(item_ids)} items; single-event mode "
-                    f"targets the FIRST ({item_ids[0]}). Pass the item id as "
-                    "the 4th argument to target a specific item."
+                    f"targets the FIRST ({item_ids[0]}). Pass a line item id or "
+                    "its 1-based sequence (1, 2, 3 …) as the 3rd argument to "
+                    "target a specific item."
                 )
             plan = [(event_arg, item_ids[0])]
 
         print(f"\ntriggering {len(plan)} webhook push(es)")
         results = []
         for event_type, item_id in plan:
-            label = event_type if len(item_ids) <= 1 and not item_selector else f"{event_type} [item {item_id}]"
+            label = event_type if len(item_ids) <= 1 and not item_arg else f"{event_type} [item {item_id}]"
             payload = _build_payload(event_type, qpmn_order_id, item_id, order.id)
             results.append((label, _push(webhook_url, client.store_key, event_type, payload, label)))
 
