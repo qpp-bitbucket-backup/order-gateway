@@ -37,23 +37,14 @@ class VFSService:
         at order creation — our internal ``order.order_id`` UUID (see
         ``_vfs_order_id``); VFS keys its shipped-status data on that id.
 
-        ``shippedDate``/``trackingNumber``/``trackingUrl`` come from the
-        inbound QPMN ``package_shipped`` event (``shipments[0]``, QPMN's own
-        shape — see ``QpmnWebhookShipment``).
+        ``shippedDate`` comes from the inbound QPMN ``package_shipped`` event
+        (``shipments[0].shipDate``, epoch-ms — QPMN's own shape).
 
-        ``carrier`` is a best-effort partial: VFS doesn't submit carrier info
-        at order creation (that's QPMN's responsibility end-to-end), and
-        QPMN's ``package_shipped`` event only gives a flat "company" string,
-        not the structured code/service/serviceId/alias breakdown VFS's full
-        example shows. We map "company" onto ``carrier.code`` (closest
-        semantic match — the doc describes ``code`` as e.g. "fedex").
-        ``service`` is read from ``order.creation_payload["shippingMethod"]``
-        — the QPMN create-order payload we actually submitted for this
-        order (persisted per-order by ``push_order()``), which carries the
-        shipping method QPMN itself is responsible for fulfilling — rather
-        than an extra QPMN API call on every shipped postback.
-        ``serviceId``/``alias`` stay ``null``, rather than fabricate data
-        neither QPMN nor VFS gives us.
+        Business rule: the VFS shipped postback carries NO logistics —
+        ``trackingNumber``/``trackingUrl`` are always sent as empty strings
+        and the ``carrier`` object is omitted entirely (VFS tracks delivery
+        on its side by ``orderId``; QPMN's tracking data does not go to
+        VFS).
         """
         shipment = (shipments or [{}])[0] or {}
         ship_date_ms = shipment.get("shipDate")
@@ -67,15 +58,9 @@ class VFSService:
         return {
             "orderId": _vfs_order_id(order),
             "shippedDate": shipped_date,
-            "trackingNumber": shipment.get("trackingNumber"),
-            "trackingUrl": shipment.get("trackingUrl"),
+            "trackingNumber": "",
+            "trackingUrl": "",
             "status": OrderStatus.SHIPPED.value,
-            "carrier": {
-                "code": shipment.get("company"),
-                "service": (order.creation_payload or {}).get("shippingMethod"),
-                "serviceId": None,
-                "alias": None,
-            },
         }
 
     def send_status_postback(

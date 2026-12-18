@@ -86,7 +86,6 @@ class TestPostbackPayloadOrderId:
 
     def test_shipped_payload_uses_internal_order_id(self):
         order = _order(order_id="6a7b481e9d554ec5d53d63f6", raw_source_order_id=RAW_ID)
-        order.creation_payload = {"shippingMethod": "standard"}
         result, captured = self._capture_post(order, "shipped", shipments=[{
             "shipDate": 1793867400500,
             "trackingNumber": "SF123",
@@ -98,9 +97,13 @@ class TestPostbackPayloadOrderId:
         assert result["success"] is True
         assert payload["orderId"] == "6a7b481e9d554ec5d53d63f6"
         assert payload["status"] == "shipped"
-        assert payload["trackingNumber"] == "SF123"
-        assert payload["carrier"]["code"] == "SF"
-        assert payload["carrier"]["service"] == "standard"
+        # No logistics on the VFS shipped postback: tracking fields are
+        # always empty and carrier is omitted — even when the QPMN
+        # package_shipped event carries them.
+        assert payload["trackingNumber"] == ""
+        assert payload["trackingUrl"] == ""
+        assert "carrier" not in payload
+        assert payload["shippedDate"] == "2026-11-05T08:30:00.500Z"
 
     def test_custom_payload_override_sent_verbatim(self):
         order = _order(order_id="6a7b481e9d554ec5d53d63f6")

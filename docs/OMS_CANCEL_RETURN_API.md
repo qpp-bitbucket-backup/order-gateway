@@ -276,6 +276,7 @@ OMS 狀態回推（API-002）詞彙同步新增 `returning` / `returncompleted`�
 ## 5. 審計與通知
 
 - 每個 OMS 入站請求寫一筆 `webhook_logs`（`direction=inbound`、`source="OMS"`、完整 payload + 處理結果 PROCESSED/FAILED），對齊 QPMN 入站 webhook 的記錄模式
+- **出站去重**：同一訂單的同一 outbound 事件（`source` + `order_id` + `event_status`）**每渠道只送達一次**——已有 PROCESSED 行時，後續重複事件（QPMN 重複推送、手工重觸發）在 `notify_oms` / `notify_vfs` 任務層標記 SKIPPED 不再發送；**例外**：`order_item_audited` / `order_item_produced` 為每組件合法多次的事件，去重鍵額外包含 `store_order_item_id`（每個組件的事件各送達一次，僅同一組件的重複被跳過）；FAILED/重試中的行不攔截後續嘗試，渠道間（OMS/VFS）互不影響（見 `_skip_duplicate_outbound`，`app/tasks/notifications.py`）
 - 訂單級日誌：`oms_cancel_requested`（含取消原因）、`order_return_requested`（含完整退貨 payload）、`qpmn_return_failed`（QPMN 失敗詳情）、`parallel_card_cancelled_for_return` / `parallel_card_cancelled_for_base_cancel` / `parallel_card_cancel_skipped` / `parallel_card_cancel_failed`（母單退貨/取消觸發的平行卡取消）
 - 狀態變更郵件通知復用現有 per-client notification_config 機制；平行卡取消僅走 `return_rework` 通知組（無 OMS/VFS postback、無 level 郵件）
 

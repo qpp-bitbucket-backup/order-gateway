@@ -233,6 +233,11 @@ ALERTS: Dict[str, Dict[str, Dict[str, str]]] = {
             "failure_type": "qpmn_webhook_unmapped_event_type",
             "message": "receive_order_status: unmapped event type '{event_type}'",
         },
+        "INVALID_PAYLOAD": {
+            "level": SENTRY_LEVEL_WARNING,
+            "failure_type": "qpmn_webhook_invalid_payload",
+            "message": "receive_order_status: payload validation failed for '{event_type}' event (order {order_id}): {error}",
+        },
         "MISSING_ORDER_ID": {
             "level": SENTRY_LEVEL_ERROR,
             "failure_type": "qpmn_webhook_missing_order_id",
