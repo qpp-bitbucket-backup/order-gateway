@@ -91,13 +91,6 @@ class VFSService:
         postbackAddress, business error); raises on 5xx/network so the
         caller can retry.
         """
-        postback_url = (order.order_data or {}).get("postbackAddress")
-        if not postback_url:
-            logger.warning(
-                "[VFS] No postbackAddress on order %s – skipping postback.", order.order_id
-            )
-            return {"success": False, "message": "postbackAddress not set on order"}
-
         if payload_override is not None:
             payload: Dict[str, Any] = payload_override
         elif event_status == OrderStatus.SHIPPED.value:
@@ -106,6 +99,21 @@ class VFSService:
             payload = {
                 "orderId": _vfs_order_id(order),
                 "status": event_status,
+            }
+
+        postback_url = (order.order_data or {}).get("postbackAddress")
+        if not postback_url:
+            logger.warning(
+                "[VFS] No postbackAddress on order %s – skipping postback.", order.order_id
+            )
+            # The built (sanitized) body rides along even on this early
+            # return: the notify task overwrites the outbound log's
+            # dispatch-time placeholder payload with it, so audit rows
+            # show what WOULD have been sent (no raw QPMN tracking data).
+            return {
+                "success": False,
+                "message": "postbackAddress not set on order",
+                "request_payload": payload,
             }
 
         if USE_MOCK:

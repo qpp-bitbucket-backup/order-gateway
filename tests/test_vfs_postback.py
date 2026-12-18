@@ -195,3 +195,9 @@ class TestPostbackPayloadOrderId:
 
         assert result["success"] is False
         assert "postbackAddress not set" in result["message"]
+        # Even on the early skip, the built body rides along so the notify
+        # task overwrites the log's dispatch-time placeholder payload.
+        assert result["request_payload"] == {
+            "orderId": "6a7b481e9d554ec5d53d63f6",
+            "status": "produced",
+        }
