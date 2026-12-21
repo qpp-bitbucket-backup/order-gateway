@@ -1,6 +1,10 @@
 image: python:3.11
 
 definitions:
+  services:
+    docker-build:
+      type: docker
+      memory: 2048
   steps:
     - step: &build-step
         name: Unit tests & SonarQube analysis
@@ -33,6 +37,281 @@ definitions:
           # Use "--all" instead to mirror every branch.
           - git remote add github https://x-token-auth:${GITHUB_TOKEN}@github.com/qpp-bitbucket-backup/order-gateway.git
           - git push github $BITBUCKET_BRANCH
+    - step: &build-and-push
+        name: Build and push order-gateway image to ACR
+        image:
+          name: 368264529788.dkr.ecr.ap-southeast-1.amazonaws.com/aliyun-cli:3.6.5
+          aws:
+            oidc-role: arn:aws:iam::368264529788:role/bitbucket-pull-aliyun-cli-ecr
+        oidc: true
+        clone:
+          enabled: false
+        max-time: 30
+        services:
+          - docker-build
+        caches:
+          - docker
+        script:
+          - export DOCKER_BUILDKIT=0
+          - |
+              set -eu
+              if [ -z "${BITBUCKET_TAG:-}" ] && [ -z "${BITBUCKET_PR_ID:-}" ] && [ "${BITBUCKET_BRANCH:-}" != "develop" ]; then
+                echo "This build only runs for a tag or a PR merge into develop."
+                exit 1
+              fi
+              cd "$BITBUCKET_CLONE_DIR"
+              if [ ! -d .git ]; then
+                git config --global "http.$BITBUCKET_GIT_HTTP_ORIGIN.proxy" "http://localhost:29418/"
+                git clone "http://bitbucket.org/$BITBUCKET_REPO_FULL_NAME" .
+                if [ -n "${BITBUCKET_TAG:-}" ]; then
+                  git fetch origin "refs/tags/$BITBUCKET_TAG:refs/tags/$BITBUCKET_TAG"
+                fi
+                git checkout "$BITBUCKET_COMMIT"
+              fi
+              git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - |
+              set -eu
+              if [ -n "${BITBUCKET_TAG:-}" ]; then
+                IMAGE_TAG="$BITBUCKET_TAG"
+                ACR_NAMESPACE=production
+              else
+                VERSION=$(sed -nE "s/^version[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" pyproject.toml | head -1)
+                [ -n "$VERSION" ] || { echo "pyproject.toml has no version"; exit 1; }
+                IMAGE_TAG="$VERSION-$(printf '%s' "$BITBUCKET_COMMIT" | cut -c1-7)-dev"
+                ACR_NAMESPACE=uat
+              fi
+              printf '%s\n' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' || {
+                echo "Invalid Docker image tag: $IMAGE_TAG"
+                exit 1
+              }
+              ACR_IMAGE_REF="prod-plugin-acr-registry.cn-guangzhou.cr.aliyuncs.com/$ACR_NAMESPACE/order-gateway:$IMAGE_TAG"
+              GITOPS_IMAGE_REF="prod-plugin-acr-registry-vpc.cn-guangzhou.cr.aliyuncs.com/$ACR_NAMESPACE/order-gateway:$IMAGE_TAG"
+              printf 'IMAGE_TAG=%s\nGITOPS_IMAGE_REF=%s\n' "$IMAGE_TAG" "$GITOPS_IMAGE_REF" > image_tag.env
+              printf '%s\n' "$ACR_IMAGE_REF" > /tmp/acr_image_ref.txt
+              echo "Building $ACR_IMAGE_REF from the repository root"
+          - &acr-allowlist |
+              set -eu
+              RUNNER_IP=$(curl -4 -fsS --retry 3 --retry-delay 2 https://api.ipify.org)
+              printf '%s\n' "$RUNNER_IP" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || {
+                echo "Could not get a valid IPv4 address"
+                exit 1
+              }
+              printf '%s\n' "$RUNNER_IP" > /tmp/runner_ip.txt
+              printf '%s' "$BITBUCKET_STEP_OIDC_TOKEN" > /tmp/oidc_token
+              chmod 600 /tmp/oidc_token
+              aliyun configure set \
+                --profile default \
+                --mode OIDC \
+                --ram-role-arn "$ALIYUN_ROLE_ARN" \
+                --oidc-provider-arn "$ALIYUN_OIDC_PROVIDER_ARN" \
+                --oidc-token-file /tmp/oidc_token \
+                --role-session-name "bitbucket-$BITBUCKET_STEP_RUN_NUMBER" \
+                --region cn-guangzhou
+
+              ENTRIES_JSON=$(jq -cn \
+                --arg entry "$RUNNER_IP/32" \
+                --arg comment "bitbucket-$BITBUCKET_STEP_RUN_NUMBER-$(date +%s)" \
+                '[{Entry:$entry,Comment:$comment}]')
+              ACL_POLICY_CREATED=false
+              for ATTEMPT in 1 2 3; do
+                if aliyun cr CreateInstanceEndpointAclPolicy \
+                  --InstanceId "$ACR_INSTANCE_ID" \
+                  --EndpointType internet \
+                  --Entries "$ENTRIES_JSON" \
+                  --region cn-guangzhou; then
+                  ACL_POLICY_CREATED=true
+                  break
+                fi
+                [ "$ATTEMPT" -eq 3 ] || sleep 3
+              done
+              [ "$ACL_POLICY_CREATED" = true ] || echo "ACR allowlist API failed; Docker login will confirm access."
+          - &acr-login |
+              set -eu
+              for ATTEMPT in 1 2 3 4 5 6; do
+                if printf '%s' "$ACR_FIXED_PASSWORD" | docker login \
+                  --username "$ACR_USERNAME" \
+                  --password-stdin \
+                  prod-plugin-acr-registry.cn-guangzhou.cr.aliyuncs.com; then
+                  break
+                fi
+                if [ "$ATTEMPT" -eq 6 ]; then
+                  echo "ACR Docker login failed after 6 attempts"
+                  exit 1
+                fi
+                echo "ACR allowlist may still be propagating; retrying in 5 seconds ($ATTEMPT/6)"
+                sleep 5
+              done
+          - docker build -t "$(cat /tmp/acr_image_ref.txt)" .
+          - docker push "$(cat /tmp/acr_image_ref.txt)"
+          - |
+              if [ -n "${BITBUCKET_TAG:-}" ]; then
+                IMAGE_REF=$(cat /tmp/acr_image_ref.txt)
+                IMAGE_LATEST=$(printf '%s\n' "$IMAGE_REF" | sed 's/:[^:]*$/:latest/')
+                docker tag "$IMAGE_REF" "$IMAGE_LATEST"
+                docker push "$IMAGE_LATEST"
+              fi
+        artifacts:
+          - image_tag.env
+        after-script: &cleanup-acr
+          - docker logout prod-plugin-acr-registry.cn-guangzhou.cr.aliyuncs.com >/dev/null 2>&1 || true
+          - |
+              if [ -f /tmp/runner_ip.txt ]; then
+                RUNNER_IP=$(cat /tmp/runner_ip.txt)
+                ENTRIES_JSON=$(jq -cn --arg entry "$RUNNER_IP/32" '[{Entry:$entry}]')
+                aliyun cr DeleteInstanceEndpointAclPolicy \
+                  --InstanceId "$ACR_INSTANCE_ID" \
+                  --EndpointType internet \
+                  --Entries "$ENTRIES_JSON" \
+                  --region cn-guangzhou \
+                  && echo "Removed ACR allowlist entry $RUNNER_IP/32" \
+                  || echo "Could not remove the ACR allowlist entry; check the ACR console."
+              fi
+              rm -f /tmp/runner_ip.txt /tmp/oidc_token
+    - step: &verify-image
+        name: Verify production order-gateway image in ACR
+        image:
+          name: 368264529788.dkr.ecr.ap-southeast-1.amazonaws.com/aliyun-cli:3.6.5
+          aws:
+            oidc-role: arn:aws:iam::368264529788:role/bitbucket-pull-aliyun-cli-ecr
+        oidc: true
+        clone:
+          enabled: false
+        services:
+          - docker-build
+        script:
+          - |
+              set -eu
+              IMAGE_TAG="${IMAGE_TAG:?Enter the IMAGE_TAG to deploy}"
+              printf '%s\n' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' || {
+                echo "Invalid Docker image tag: $IMAGE_TAG"
+                exit 1
+              }
+              case "$IMAGE_TAG" in
+                latest) echo "Cannot deploy the mutable 'latest' tag; enter a release tag"; exit 1 ;;
+                *-dev) echo "Cannot deploy a -dev image to staging or production"; exit 1 ;;
+              esac
+              GITOPS_IMAGE_REF="prod-plugin-acr-registry-vpc.cn-guangzhou.cr.aliyuncs.com/production/order-gateway:$IMAGE_TAG"
+              printf 'IMAGE_TAG=%s\nGITOPS_IMAGE_REF=%s\n' "$IMAGE_TAG" "$GITOPS_IMAGE_REF" > image_tag.env
+          - *acr-allowlist
+          - *acr-login
+          - |
+              set -eu
+              IMAGE_TAG=$(sed -n 's/^IMAGE_TAG=//p' image_tag.env)
+              ACR_IMAGE_REF="prod-plugin-acr-registry.cn-guangzhou.cr.aliyuncs.com/production/order-gateway:$IMAGE_TAG"
+              docker manifest inspect "$ACR_IMAGE_REF" >/dev/null
+              echo "Verified production image exists: $ACR_IMAGE_REF"
+        artifacts:
+          - image_tag.env
+        after-script: *cleanup-acr
+    - step: &update-gitops
+        name: Update Order Gateway GitOps image
+        image:
+          name: 368264529788.dkr.ecr.ap-southeast-1.amazonaws.com/aliyun-cli:3.6.5
+          aws:
+            oidc-role: arn:aws:iam::368264529788:role/bitbucket-pull-aliyun-cli-ecr
+        oidc: true
+        clone:
+          enabled: false
+        script:
+          - |
+              set -eu
+              command -v yq >/dev/null 2>&1 || { echo "yq v4 is required"; exit 1; }
+              command -v git >/dev/null 2>&1 || { echo "git is required"; exit 1; }
+              [ -f image_tag.env ] || { echo "image_tag.env is missing"; exit 1; }
+              IMAGE_TAG=$(sed -n 's/^IMAGE_TAG=//p' image_tag.env)
+              GITOPS_IMAGE_REF=$(sed -n 's/^GITOPS_IMAGE_REF=//p' image_tag.env)
+              [ -n "$IMAGE_TAG" ] && [ -n "$GITOPS_IMAGE_REF" ] || { echo "image_tag.env is incomplete"; exit 1; }
+              printf '%s\n' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' || {
+                echo "Invalid Docker image tag: $IMAGE_TAG"
+                exit 1
+              }
+              [ "$IMAGE_TAG" != "latest" ] || { echo "Cannot deploy the mutable 'latest' tag"; exit 1; }
+              GITOPS_TOKEN="${GITOPS_TOKEN:?GITOPS_TOKEN repository variable is required}"
+              # One environment updates three deployments that share the same image.
+              case "$BITBUCKET_DEPLOYMENT_ENVIRONMENT" in
+                test)
+                  ACR_NAMESPACE=uat
+                  set -- topps/order-gateway/uat/deployment.yml \
+                         topps/order-gateway-worker/uat/deployment.yml \
+                         topps/order-gateway-beat/uat/deployment.yml
+                  case "$IMAGE_TAG" in *-dev) ;; *) echo "UAT deployment requires a -dev image"; exit 1 ;; esac
+                  ;;
+                staging)
+                  ACR_NAMESPACE=production
+                  set -- topps/order-gateway/staging/deployment.yml \
+                         topps/order-gateway-worker/staging/deployment.yml \
+                         topps/order-gateway-beat/staging/deployment.yml
+                  case "$IMAGE_TAG" in *-dev) echo "Cannot deploy a -dev image to staging"; exit 1 ;; esac
+                  ;;
+                production)
+                  ACR_NAMESPACE=production
+                  set -- topps/order-gateway/prod/deployment.yml \
+                         topps/order-gateway-worker/prod/deployment.yml \
+                         topps/order-gateway-beat/prod/deployment.yml
+                  case "$IMAGE_TAG" in *-dev) echo "Cannot deploy a -dev image to production"; exit 1 ;; esac
+                  ;;
+                *) echo "Unsupported Bitbucket deployment environment: $BITBUCKET_DEPLOYMENT_ENVIRONMENT"; exit 1 ;;
+              esac
+              EXPECTED_IMAGE_REF="prod-plugin-acr-registry-vpc.cn-guangzhou.cr.aliyuncs.com/$ACR_NAMESPACE/order-gateway:$IMAGE_TAG"
+              [ "$GITOPS_IMAGE_REF" = "$EXPECTED_IMAGE_REF" ] || { echo "Image ref does not match the selected environment"; exit 1; }
+              IMAGE_REPO="${EXPECTED_IMAGE_REF%:*}"
+              GITOPS_REPO_URL=https://bitbucket.org/qpp-team/gitops-ack.git
+              export GITOPS_TOKEN IMAGE_REPO IMAGE_REF="$GITOPS_IMAGE_REF"
+              ASKPASS_SCRIPT=$(mktemp)
+              trap 'rm -f "$ASKPASS_SCRIPT"' 0 HUP INT TERM
+              cat > "$ASKPASS_SCRIPT" <<'ASKPASS'
+              #!/bin/sh
+              case "$1" in
+                *Username*) printf '%s\n' 'x-token-auth' ;;
+                *Password*) printf '%s\n' "$GITOPS_TOKEN" ;;
+                *) exit 1 ;;
+              esac
+              ASKPASS
+              chmod 700 "$ASKPASS_SCRIPT"
+              export GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0
+              git clone --branch main --single-branch "$GITOPS_REPO_URL" gitops-ack
+              git -C gitops-ack config user.email "bitbucket-pipelines@qppdev.com"
+              git -C gitops-ack config user.name "Bitbucket Pipelines"
+              cd gitops-ack
+              update_manifests() {
+                for DEPLOYMENT_FILE in "$@"; do
+                  [ -f "$DEPLOYMENT_FILE" ] || { echo "Missing GitOps file: $DEPLOYMENT_FILE"; return 1; }
+                  IMAGE_LINES=$(yq eval '.. | select(tag == "!!map" and has("image")) | .image | select(tag == "!!str") | select(sub(":[^:]*$"; "") == strenv(IMAGE_REPO)) | line' "$DEPLOYMENT_FILE")
+                  [ -n "$IMAGE_LINES" ] || { echo "No $IMAGE_REPO image found in $DEPLOYMENT_FILE"; return 1; }
+                  IMAGE_COUNT=$(printf '%s\n' "$IMAGE_LINES" | wc -l)
+                  for IMAGE_LINE in $IMAGE_LINES; do
+                    printf '%s\n' "$IMAGE_LINE" | grep -Eq '^[1-9][0-9]*$' || { echo "Could not locate an image line in $DEPLOYMENT_FILE (got '$IMAGE_LINE')"; return 1; }
+                    sed -i "${IMAGE_LINE}s|^\([[:space:]]*\(-[[:space:]]\{1,\}\)\{0,1\}image:[[:space:]]*\)[^[:space:]]*|\1${IMAGE_REF}|" "$DEPLOYMENT_FILE"
+                  done
+                  # a multi-document file prints one count per document, so add them up
+                  UPDATED_COUNT=0
+                  for N in $(yq eval '[.. | select(tag == "!!map" and has("image")) | .image | select(. == strenv(IMAGE_REF))] | length' "$DEPLOYMENT_FILE"); do
+                    UPDATED_COUNT=$((UPDATED_COUNT + N))
+                  done
+                  [ "$UPDATED_COUNT" = "$IMAGE_COUNT" ] || { echo "Image update failed in $DEPLOYMENT_FILE (expected $IMAGE_COUNT, updated $UPDATED_COUNT)"; return 1; }
+                  git add "$DEPLOYMENT_FILE"
+                done
+              }
+              PUSHED=false
+              for ATTEMPT in 1 2 3; do
+                git fetch --quiet origin main
+                git reset --hard --quiet origin/main
+                update_manifests "$@"
+                if git diff --cached --quiet; then
+                  echo "GitOps already uses $IMAGE_TAG"
+                  exit 0
+                fi
+                git commit --quiet -m "chore(order-gateway-$BITBUCKET_DEPLOYMENT_ENVIRONMENT): bump image to $IMAGE_TAG [skip ci]"
+                if git push origin HEAD:main; then
+                  PUSHED=true
+                  break
+                fi
+                echo "Push rejected (attempt $ATTEMPT/3); retrying on the latest main"
+                [ "$ATTEMPT" -eq 3 ] || sleep 3
+              done
+              [ "$PUSHED" = true ] || { echo "Could not push GitOps update after 3 attempts"; exit 1; }
+              echo "Updated $BITBUCKET_DEPLOYMENT_ENVIRONMENT GitOps manifests to $IMAGE_TAG"
+
   caches:
     sonar: ~/.sonar
 
@@ -44,3 +323,41 @@ pipelines:
     '{master}':
       - step: *build-step
       - step: *sync-to-github
+
+  tags:
+    '**':
+      - step: *build-and-push
+
+  custom:
+    dev-on-merge:
+      - step: *build-and-push
+      - step:
+          <<: *update-gitops
+          name: Update Order Gateway UAT GitOps
+          deployment: test
+
+    deploy-staging:
+      - variables:
+          - name: IMAGE_TAG
+            description: "Git tag to deploy, e.g. 1.0.0 (latest is not allowed)"
+      - step: *verify-image
+      - step:
+          <<: *update-gitops
+          name: Deploy Order Gateway to Staging
+          deployment: staging
+
+    deploy-prod:
+      - variables:
+          - name: IMAGE_TAG
+            description: "Git tag to deploy, e.g. 1.0.0 (latest is not allowed)"
+      - step: *verify-image
+      - step:
+          <<: *update-gitops
+          name: Deploy Order Gateway to Production
+          deployment: production
+
+triggers:
+  pullrequest-fulfilled:
+    - condition: BITBUCKET_PR_DESTINATION_BRANCH == "develop"
+      pipelines:
+        - dev-on-merge
