@@ -227,10 +227,11 @@ class TestShipmentCancellableStatuses:
         assert order.status == OrderStatus.CANCELLED
 
 
-class TestVfsCancelBlockedAfterReview:
-    """TI-88: once QPMN has reviewed an order (SHIPMENT_CANCELLABLE_STATUSES),
-    the VFS cancel API must 409 instead of succeeding — only the OMS cancel
-    API may use the shipment-cancel API (§3.4) from that point on."""
+class TestVfsCancelAfterReview:
+    """Orders past QPMN review (SHIPMENT_CANCELLABLE_STATUSES:
+    printready/printed/produced) are cancelled via the shipment-cancel API
+    (§3.4) from BOTH the OMS and the VFS cancel entry points — TI-88's
+    VFS-only restriction was lifted on request."""
 
     @staticmethod
     def _sqlite_session():
@@ -239,20 +240,22 @@ class TestVfsCancelBlockedAfterReview:
         return Session(engine)
 
     @pytest.mark.parametrize("status", [OrderStatus.PRINTREADY, OrderStatus.PRINTED, OrderStatus.PRODUCED])
-    def test_vfs_initiated_cancel_rejected_in_shipment_range(self, status):
+    def test_vfs_initiated_cancel_uses_shipment_cancel_api(self, status):
         session = self._sqlite_session()
         order = Order(order_id="o3", source_account="a", source_order_id="s3", status=status, store_id="store-1")
         session.add(order)
         session.commit()
 
-        with patch.object(order_service, "cancel_qpmn_shipment") as mock_shipment, \
-             patch.object(order_service, "cancel_qpmn_order") as mock_order:
-            with pytest.raises(OrderNotCancellableError, match="VFS API"):
-                order_service.cancel_order(session, order, initiated_by="vfs")
+        with patch.object(order_service, "cancel_qpmn_shipment", return_value={"success": True}) as mock_shipment, \
+             patch.object(order_service, "cancel_qpmn_order") as mock_order, \
+             patch("app.tasks.notifications.notify_order_status_email"), \
+             patch("app.services.order.notify_vfs"), \
+             patch("app.services.order.notify_oms"):
+            order_service.cancel_order(session, order, initiated_by="vfs")
 
-        mock_shipment.assert_not_called()
+        mock_shipment.assert_called_once_with(order)
         mock_order.assert_not_called()
-        assert order.status == status
+        assert order.status == OrderStatus.CANCELLED
 
     def test_vfs_initiated_cancel_still_allowed_before_reviewed(self):
         session = self._sqlite_session()
