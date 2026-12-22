@@ -39,6 +39,8 @@ STATUS_NOTIFICATION_LEVEL: Dict[OrderStatus, NotificationLevel] = {
     # 退貨中需要關注（退貨完成為正常終態，info 即可）
     OrderStatus.RETURNING: NotificationLevel.WARNING,
     OrderStatus.RETURN_COMPLETED: NotificationLevel.INFO,
+    # 退款是售後事件，母單不再出貨 / 平行卡需人工確認是否停止發貨
+    OrderStatus.REFUNDED: NotificationLevel.WARNING,
 }
 
 

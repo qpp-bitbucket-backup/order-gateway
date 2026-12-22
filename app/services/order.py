@@ -27,6 +27,7 @@ from app.services.address_mapping import get_state_code, to_iso_country_code
 from app.services.order_notifications import (
     enqueue_status_change_email,
     enqueue_return_rework_category_email,
+    enqueue_parallel_card_refund_email,
     record_status_change,
     status_notification_level,
 )
@@ -306,6 +307,18 @@ NON_CANCELLABLE_STATUSES = {
     OrderStatus.CANCELLED,
     OrderStatus.RETURNING,
     OrderStatus.RETURN_COMPLETED,
+    OrderStatus.REFUNDED,
+}
+
+# Statuses from which the platform refund API may be applied: the goods are
+# in the customer's hands (shipped / returning / return completed), so the
+# refund decision is a business/after-sales action rather than a production
+# one. REFUNDED itself is terminal — a refunded order cannot be refunded
+# again.
+REFUNDABLE_STATUSES = {
+    OrderStatus.SHIPPED,
+    OrderStatus.RETURNING,
+    OrderStatus.RETURN_COMPLETED,
 }
 
 # Statuses that allow deletion via the platform API (soft delete): the order
@@ -354,6 +367,15 @@ class OrderNotReturnableError(ValueError):
     """Raised when the order status does not allow a return (HTTP 409).
 
     Only SHIPPED orders can initiate a return via the OMS return API."""
+    pass
+
+
+class OrderNotRefundableError(ValueError):
+    """Raised when the order status does not allow a refund (HTTP 409).
+
+    Only SHIPPED / RETURNING / RETURN_COMPLETED orders can be refunded via
+    the platform refund API; an already-REFUNDED order cannot be refunded
+    again (terminal state)."""
     pass
 
 
@@ -1965,6 +1987,117 @@ class OrderService:
             status_code=qpmn_status_code,
             error=error_detail,
         )
+
+    def refund_order(
+        self,
+        session: Session,
+        order: Order,
+        refund_data: Optional[Dict[str, Any]] = None,
+        initiated_by: Optional[str] = None,
+    ) -> Tuple[Order, int]:
+        """
+        Mark an order refunded via the platform refund API.
+
+        Internal management action — no QPMN call, no OMS/VFS postback: the
+        refund originates on the platform/OMS side (they initiated it), and
+        QPMN has no refund event vocabulary. The transition only:
+
+        1. stores the free-form refund JSON on ``order.refund`` (frontend
+           data plus gateway audit fields ``applied_by`` / ``applied_at``);
+        2. moves the order to the terminal REFUNDED status
+           (``record_status_change`` → level-tagged log entry + the standard
+           level email);
+        3. sends the return_rework group a "parallel card of a refunded
+           base card" alert email for every active parallel card — the
+           after-sales team must then contact Topps Now customer service
+           to confirm whether the parallel card's shipment should be
+           stopped (the email carries a Cancel Shipment button linking to
+           the parallel card's order page; the actual cancel is confirmed
+           manually via the platform cancel API). Per-card failures are
+           logged + captured to Sentry without blocking the refund.
+
+        Returns ``(order, parallel_cards_alerted)``.
+
+        Raises:
+            OrderNotRefundableError: If the order status is not SHIPPED /
+                RETURNING / RETURN_COMPLETED, or it is already REFUNDED
+                (HTTP 409).
+        """
+        if order.status not in REFUNDABLE_STATUSES:
+            self.append_log(
+                order, "refund_rejected",
+                f"Cannot refund order with status '{order.status.value}' "
+                f"(only shipped/returning/returncompleted orders can be refunded).",
+            )
+            session.add(order)
+            session.commit()
+            session.refresh(order)
+            raise OrderNotRefundableError(
+                f"Cannot refund order with status '{order.status.value}'. "
+                f"Only shipped, returning or returncompleted orders can be refunded."
+            )
+
+        refund_record = dict(refund_data or {})
+        refund_record.setdefault("applied_by", initiated_by or "platform_api")
+        refund_record.setdefault(
+            "applied_at", datetime.now(timezone.utc).isoformat(),
+        )
+        order.refund = refund_record
+
+        refund_msg = "Order refunded via the platform refund API"
+        from_status, level = record_status_change(
+            order, OrderStatus.REFUNDED, "order_refunded", refund_msg,
+            extra={"refund": refund_record},
+        )
+        session.add(order)
+        session.commit()
+        session.refresh(order)
+        enqueue_status_change_email(
+            session, order, from_status, OrderStatus.REFUNDED, level, refund_msg,
+        )
+
+        # Alert the return_rework group for every active parallel card: the
+        # physical cards ship with the refunded base card, so someone must
+        # decide whether to stop the shipment. Non-blocking — a failed
+        # alert never rolls back the refund itself.
+        alerted = 0
+        try:
+            parallel_cards = self.find_parallel_cards_for_base(
+                session, order.source_order_id, store_id=order.store_id,
+            )
+        except Exception as exc:
+            parallel_cards = []
+            logger.error(
+                "[OrderService] Parallel card lookup failed for refunded order "
+                "%s: %s",
+                order.order_id, exc,
+            )
+            _capture_return_alert(
+                "PARALLEL_CARD_CANCEL_FAILED", order.order_id,
+                base_source_order_id=order.source_order_id,
+                error=str(exc),
+            )
+        for card in parallel_cards:
+            try:
+                if enqueue_parallel_card_refund_email(session, card, order):
+                    alerted += 1
+            except Exception as exc:
+                logger.error(
+                    "[OrderService] Parallel card refund alert failed for "
+                    "card %s of refunded order %s: %s",
+                    card.order_id, order.order_id, exc,
+                )
+                _capture_return_alert(
+                    "PARALLEL_CARD_CANCEL_FAILED", card.order_id,
+                    base_source_order_id=order.source_order_id,
+                    error=str(exc),
+                )
+
+        logger.info(
+            "[OrderService] Order %s refunded by %s (%s parallel card(s) alerted)",
+            order.order_id, refund_record.get("applied_by"), alerted,
+        )
+        return order, alerted
 
     def cancel_parallel_cards_of_base(
         self,

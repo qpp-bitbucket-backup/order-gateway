@@ -62,10 +62,14 @@ HP SiteFlow（前身為 OneFlow）的 `orderData.status` 字段記錄訂單在�
 | `RECEIVED` | `received` | 直接映射 |
 | `PENDING` | `received` | 合併到 `received` |
 | `VALIDATED` | `dataready` | 驗證通過 |
+| `COOLING_OFF` | `dataready` | 內部冷靜期階段，合併到 `dataready` |
 | `PROCESSING` | `dataready` | 處理中，合併到 `dataready` |
 | `PRINTREADY` | `printready` | 直接映射 |
 | `PRINTED` | `printed` | 直接映射 |
 | `SHIPPED` | `shipped` | 直接映射 |
+| `RETURNING` | `shipped` | 退貨為 OMS 側發起，對外部維持 `shipped` |
+| `RETURN_COMPLETED` | `shipped` | 同上 |
+| `REFUNDED` | `shipped` | 退款為平台/OMS 側售後操作，對外部維持 `shipped` |
 | `CANCELLED` | `cancelled` | 直接映射 |
 | `ERRORED` | `error` | 直接映射 |
 | `FAILED` | `error` | 合併到 `error` |

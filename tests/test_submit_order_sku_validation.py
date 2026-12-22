@@ -134,7 +134,9 @@ def test_regex_matching_sku_passes(client_session):
 
 def test_parallel_card_skips_sku_validation(client_session):
     client, session = client_session
-    parent = SimpleNamespace(order_id="ord-0", source_order_id="base")
+    # The submit path checks the parent's status for the refund alert
+    # (base card already refunded) — the mock parent carries one.
+    parent = SimpleNamespace(order_id="ord-0", source_order_id="base", status=OrderStatus.PROCESSING)
     # source_account is NOT NULL — the parallel-card branch persists the
     # created order (logs update) before responding.
     created = Order(

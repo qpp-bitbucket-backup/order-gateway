@@ -206,6 +206,7 @@ class PlatformOrderSummary(BaseModel):
     type: str = Field("base_card", description="Order type (base_card, parallel_card or rework)")
     coolingOffSeconds: Optional[int] = Field(None, description="Cooling-off period (seconds) applied to this order; with the order_cooling_off log timestamp the frontend can render the countdown (NULL = no cooling-off)")
     creationPayload: Optional[Dict[str, Any]] = Field(None, description="QPMN create-order payload submitted by the last push attempt")
+    refund: Optional[Dict[str, Any]] = Field(None, description="Refund information (JSON) recorded when the platform refund API was applied; NULL = the order has not been refunded")
     parentSourceOrderId: Optional[str] = Field(None, description="Parent order's sourceOrderId (parallel card: the base card; rework: the order this one redoes)")
     parentOrderId: Optional[str] = Field(None, description="Parent order's internal order ID (parallel card: the base card; rework: the order this one redoes)")
     parentStoreOrderId: Optional[str] = Field(None, description="Parent order's store order ID (parallel card: the base card; rework: the order this one redoes)")
@@ -282,9 +283,11 @@ class PlatformFullOrder(BaseModel):
     type: str = Field("base_card", description="Order type (base_card, parallel_card or rework)")
     coolingOffSeconds: Optional[int] = Field(None, description="Cooling-off period (seconds) applied to this order; with the order_cooling_off log timestamp the frontend can render the countdown (NULL = no cooling-off)")
     creationPayload: Optional[Dict[str, Any]] = Field(None, description="QPMN create-order payload submitted by the last push attempt")
+    refund: Optional[Dict[str, Any]] = Field(None, description="Refund information (JSON) recorded when the platform refund API was applied; NULL = the order has not been refunded")
     parentSourceOrderId: Optional[str] = Field(None, description="Parent order's sourceOrderId (parallel card: the base card; rework: the order this one redoes)")
     parentOrderId: Optional[str] = Field(None, description="Parent order's internal order ID (parallel card: the base card; rework: the order this one redoes)")
     parentStoreOrderId: Optional[str] = Field(None, description="Parent order's store order ID (parallel card: the base card; rework: the order this one redoes)")
+    parentRefund: Optional[Dict[str, Any]] = Field(None, description="Parallel-card orders only: the base card order's refund record, shown in the platform cancel-shipment confirmation dialog (NULL = base card not refunded)")
     createdAt: Optional[str] = Field(None, description="Created timestamp")
     updatedAt: Optional[str] = Field(None, description="Updated timestamp")
     deliveryAddress: Optional[MaskedAddress] = Field(None, description="Latest delivery address with PII masked")
@@ -382,6 +385,45 @@ class PlatformOrderQueryResponse(BaseModel):
     partnerOrderId: Optional[str] = Field(None, description="QPMN partner order number captured from data.logisticsInfo.orderNumber (set after this query)")
     status: Optional[str] = Field(None, description="Current gateway status of the order")
     data: Optional[Dict[str, Any]] = Field(None, description="QPMN order detail (newest entry matching the order's orderNumber from GET /store/{store_id}/orders)")
+
+
+class PlatformOrderRefundRequest(BaseModel):
+    """Request body for POST /api/platform/orders/{order_id}/refund.
+
+    The refund details are free-form JSON and are accepted in either of
+    two shapes:
+
+    * wrapped — ``{"refundData": {...}}`` (the documented field);
+    * flat — the details object itself as the body, e.g.
+      ``{"isFullRefund": false, "items": [...]}`` (what the platform
+      frontend actually sends).
+
+    Flat bodies are collected via ``extra="allow"``; whichever shape the
+    caller uses, the details are stored as-is on ``orders.refund``
+    together with the audit fields the gateway adds (applied_by /
+    applied_at).
+    """
+    model_config = ConfigDict(extra="allow")
+
+    refundData: Optional[Dict[str, Any]] = Field(None, description="Refund details submitted by the platform frontend (amount, reason, transaction id, ...) — stored as-is in orders.refund; when omitted, the remaining body fields are used as the details (flat form)")
+
+
+class PlatformOrderRefundResponse(BaseModel):
+    """Schema for platform order refund response."""
+    success: bool = Field(True, description="Request success status")
+    message: str = Field(..., description="Refund result message")
+    orderId: Optional[str] = Field(None, description="Internal order ID of the refunded order")
+    status: Optional[str] = Field(None, description="Order status after the refund (refunded)")
+    refund: Optional[Dict[str, Any]] = Field(None, description="The refund record stored on the order (refundData + applied_by/applied_at)")
+    parallelCardsAlerted: int = Field(0, description="Number of active parallel-card orders that were sent the refund alert email")
+
+
+class PlatformOrderCancelResponse(BaseModel):
+    """Schema for platform order cancel response."""
+    success: bool = Field(True, description="Request success status")
+    message: str = Field(..., description="Cancel result message")
+    orderId: Optional[str] = Field(None, description="Internal order ID of the cancelled order")
+    status: Optional[str] = Field(None, description="Order status after the cancellation (cancelled)")
 
 
 class OrdersListResponse(BaseModel):

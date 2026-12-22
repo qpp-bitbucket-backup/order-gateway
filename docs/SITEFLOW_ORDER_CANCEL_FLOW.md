@@ -134,14 +134,15 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 > 可取消」的限制已按需求解除）；`SHIPMENT_CANCELLABLE_STATUSES` 內部取消
 > （平行卡級聯、內容更新重建）同樣走 shipment-cancel。
 
-### 3.2 拒絕取消的狀態（4 個，返回 409 Conflict）
+### 3.2 拒絕取消的狀態（5 個，返回 409 Conflict）
 
 | 內部狀態 | 對外狀態 | 拒絕原因 |
 |----------|----------|----------|
 | `SHIPPED` | `shipped` | 已出貨（終端狀態） |
 | `CANCELLED` | `cancelled` | 已是取消終端狀態（冪等重複請求也返回 409） |
 | `RETURNING` | `returning` | 退貨流程中 |
-| `RETURN_COMPLETED` | `returncompleted` | 退貨完成（終端狀態） |
+| `RETURN_COMPLETED` | `returncompleted` | 退貨完成 |
+| `REFUNDED` | `shipped` | 已退款（終端狀態；退款由 platform refund API 套用） |
 
 拒絕時錯誤訊息：`"Cannot cancel order with status '<status>'."`，
 同時會在 `order.logs` 寫入一條 `cancel_rejected` 日誌。
@@ -150,6 +151,12 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 > 本網關同樣從 `SHIPPED` 起拒絕；已審核未出貨（`PRINTREADY`~`PRODUCED`）
 > 兩側均可經 shipment-cancel 取消，不會出現「本網關放行、QPMN 拒絕」的
 > 錯配。
+>
+> **退款與取消的銜接**：母卡退至 `REFUNDED` 時（或退款後新平行卡提交時），
+> 其活躍平行卡不會自動取消——系統向 return_rework 組發送 `[REFUND]`
+> 警示郵件（含紅色 Cancel Shipment 按鈕鏈至平行卡訂單頁），由人工聯繫
+> Topps Now 客服確認後，經平台取消 API（`POST /api/platform/orders/{id}/cancel`）
+> 完成取消。詳見 QPMN_CS_RETURN_REWORK_SOP.md §3.3 與 PLATFORM_REFUND_API.md。
 
 ---
 
