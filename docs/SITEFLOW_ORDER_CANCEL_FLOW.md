@@ -108,7 +108,9 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 
 ## 3. 可取消 / 拒絕狀態對照表
 
-### 3.1 允許取消的狀態（7 個）
+### 3.1 允許取消的狀態
+
+**走 QPMN order-cancel API（§3.3，審核前）的 7 個狀態：**
 
 | 內部狀態 | 對外狀態 | 說明 |
 |----------|----------|------|
@@ -120,25 +122,34 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 | `FAILED` | `error` | 推送/處理失敗，放棄重試而取消 |
 | `ERRORED` | `error` | 異常狀態，人工決定取消 |
 
-> 與狀態機 `ORDER_STATE_TRANSITIONS` 一致：`CANCELLED` 恰好只從上述 7 個狀態可達。
+**走 QPMN shipment-cancel API（§3.4，已審核未出貨）的 3 個狀態：**
 
-### 3.2 拒絕取消的狀態（5 個，返回 409 Conflict）
-
-| 內部狀態 | 對外狀態 | 拒絕原因 |
-|----------|----------|----------|
+| 內部狀態 | 對外狀態 | 說明 |
+|----------|----------|------|
 | `PRINTREADY` | `printready` | 已推送 QPMN 並通過審核，進入生產流程 |
 | `PRINTED` | `printed` | 部分組件已列印完成 |
 | `PRODUCED` | `produced` | 全部組件生產完成，準備出貨 |
+
+> VFS 與 OMS 兩個取消入口均允許取消這 3 個狀態（原 TI-88「過審後僅 OMS
+> 可取消」的限制已按需求解除）；`SHIPMENT_CANCELLABLE_STATUSES` 內部取消
+> （平行卡級聯、內容更新重建）同樣走 shipment-cancel。
+
+### 3.2 拒絕取消的狀態（4 個，返回 409 Conflict）
+
+| 內部狀態 | 對外狀態 | 拒絕原因 |
+|----------|----------|----------|
 | `SHIPPED` | `shipped` | 已出貨（終端狀態） |
 | `CANCELLED` | `cancelled` | 已是取消終端狀態（冪等重複請求也返回 409） |
+| `RETURNING` | `returning` | 退貨流程中 |
+| `RETURN_COMPLETED` | `returncompleted` | 退貨完成（終端狀態） |
 
 拒絕時錯誤訊息：`"Cannot cancel order with status '<status>'."`，
 同時會在 `order.logs` 寫入一條 `cancel_rejected` 日誌。
 
-> `NON_CANCELLABLE_STATUSES` 邊界與 QPMN 對齊：QPMN 側「已審核（reviewed）及之後」
-> 即不可取消；本網關對應的 `PRINTREADY`（由 QPMN `order_item_audited` 事件驅動）起
-> 即拒絕，因此正常時序下不會出現「本網關放行、QPMN 拒絕（422 ORDER_ITEM_REVIEWED）」
-> 的情況——僅在兩側狀態存在短暫競態窗口時可能發生。
+> `NON_CANCELLABLE_STATUSES` 邊界與 QPMN 對齊：出貨後 QPMN 側無法取消，
+> 本網關同樣從 `SHIPPED` 起拒絕；已審核未出貨（`PRINTREADY`~`PRODUCED`）
+> 兩側均可經 shipment-cancel 取消，不會出現「本網關放行、QPMN 拒絕」的
+> 錯配。
 
 ---
 
