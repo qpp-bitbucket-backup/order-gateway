@@ -44,6 +44,9 @@ from app.schemas.order import (
     PlatformOrderReorderResponse,
     PlatformOrderDeleteResponse,
     PlatformOrderQueryResponse,
+    PlatformOrderRefundRequest,
+    PlatformOrderRefundResponse,
+    PlatformOrderCancelResponse,
 )
 from app.core.auth_oneflow import verify_oneflow_auth, get_client_store_id
 from app.core.auth_jwt import get_current_user, resolve_scoped_store_id, require_editor_or_above
@@ -54,6 +57,7 @@ from app.models.webhook_log import WebhookLog, WebhookDirection
 from app.services.order import (
     order_service,
     OrderNotCancellableError,
+    OrderNotRefundableError,
     QPMNCancelError,
     ReorderValidationError,
     ReorderConflictError,
@@ -65,7 +69,11 @@ from app.services.order import (
     parallel_card_item_barcode,
 )
 from app.services.client import client_service
-from app.services.order_notifications import enqueue_status_change_email, record_status_change
+from app.services.order_notifications import (
+    enqueue_status_change_email,
+    enqueue_parallel_card_refund_email,
+    record_status_change,
+)
 from app.services.sku_matching import find_sku_by_ref
 from app.services.oss import oss_service
 from app.tasks.orders import publish_order
@@ -195,7 +203,9 @@ def _find_order_for_vfs_cancel(
 # view (returns are initiated via the OMS return API, VFS is not part of
 # that flow) — both surface as "shipped", the status the order had before
 # the return started. OMS still receives the real values via API-002
-# (OMS_STATUS_MAP).
+# (OMS_STATUS_MAP). REFUNDED follows the same rule: the refund is a
+# platform/OMS-side after-sales action, so external queries keep surfacing
+# the pre-refund "shipped" state.
 _EXTERNAL_STATUS_MAP: dict = {
     OrderStatus.RECEIVED: "received",
     OrderStatus.PENDING: "received",
@@ -208,6 +218,7 @@ _EXTERNAL_STATUS_MAP: dict = {
     OrderStatus.SHIPPED: "shipped",
     OrderStatus.RETURNING: "shipped",
     OrderStatus.RETURN_COMPLETED: "shipped",
+    OrderStatus.REFUNDED: "shipped",
     OrderStatus.ERRORED: "error",
     OrderStatus.CANCELLED: "cancelled",
     OrderStatus.FAILED: "error",
@@ -271,6 +282,22 @@ def _parallel_parent_refs(session: Session, order: Order) -> tuple:
     if not parent:
         return (None, None, None)
     return (parent.order_id, parent.source_order_id, parent.store_order_id)
+
+
+def _parallel_parent_refund(session: Session, order: Order) -> Optional[Dict[str, Any]]:
+    """The base card order's refund record for a parallel-card order.
+
+    The platform frontend's cancel-shipment confirmation dialog on a
+    parallel-card order page shows this record ("the base card has been
+    refunded with ...") before the user confirms the cancel. Non
+    parallel-card orders / missing / un-refunded parents yield ``None``.
+    """
+    if order.type != OrderType.PARALLEL_CARD:
+        return None
+    parent = order_service.find_parallel_card_parent(
+        session, order.source_order_id, store_id=order.store_id
+    )
+    return parent.refund if parent else None
 
 
 # Internal keys stored in the DB ``source`` JSON column that are not part of
@@ -899,6 +926,21 @@ def submit_order(
             session.add(order)
             session.commit()
             session.refresh(order)
+
+            # A parallel card arriving AFTER its base card was refunded:
+            # the shipment decision is a human call — alert the
+            # return_rework group (Topps Now confirmation + Cancel
+            # Shipment button in the email) instead of auto-cancelling.
+            # Non-blocking: the submission itself already succeeded.
+            if parallel_parent.status == OrderStatus.REFUNDED:
+                try:
+                    enqueue_parallel_card_refund_email(session, order, parallel_parent)
+                except Exception as alert_exc:
+                    logger.error(
+                        "[submit_order] Refund alert email failed for parallel "
+                        "card %s of refunded base card %s: %s",
+                        order.order_id, parallel_parent.order_id, alert_exc,
+                    )
 
         # Upload order payload to OSS and get pre-signed URL
         oss_url = None
@@ -1646,6 +1688,7 @@ def platform_get_orders(
                 type=order.type.value,
                 coolingOffSeconds=order.cooling_off_seconds,
                 creationPayload=order.creation_payload,
+                refund=order.refund,
                 parentSourceOrderId=parent_source_order_id,
                 parentOrderId=parent_order_id,
                 parentStoreOrderId=parent_store_order_id,
@@ -1788,9 +1831,11 @@ def platform_get_order(
             type=order.type.value,
             coolingOffSeconds=order.cooling_off_seconds,
             creationPayload=order.creation_payload,
+            refund=order.refund,
             parentSourceOrderId=parent_source_order_id,
             parentOrderId=parent_order_id,
             parentStoreOrderId=parent_store_order_id,
+            parentRefund=_parallel_parent_refund(session, order),
             createdAt=order.created_at.isoformat() if order.created_at else None,
             updatedAt=order.updated_at.isoformat() if order.updated_at else None,
             deliveryAddress=masked_delivery,
@@ -2226,4 +2271,159 @@ def platform_delete_order(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to delete order: {str(e)}",
+        )
+
+
+@jwt_router.post("/orders/{order_id}/refund", response_model=PlatformOrderRefundResponse)
+def platform_refund_order(
+    order_id: str,
+    request: PlatformOrderRefundRequest,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_editor_or_above),
+):
+    """
+    Refund Order (JWT) - Mark an order as refunded and store the refund info.
+
+    Requires JWT Bearer token with editor or admin role. EDITOR users can
+    only refund orders belonging to their own store; ADMIN is unrestricted.
+
+    An order may only be refunded when its status is ``shipped``,
+    ``returning`` or ``returncompleted``. On success the order moves to the
+    terminal ``refunded`` status and the refund details JSON is stored on
+    ``order.refund`` together with the gateway's audit fields
+    (``applied_by`` / ``applied_at``). No QPMN call is made and OMS/VFS are
+    not notified — the refund originates on the platform/OMS side.
+
+    The refund details are accepted either wrapped (``{"refundData":
+    {...}}``) or flat (the details object itself as the body, e.g.
+    ``{"isFullRefund": false, "items": [...]}`` — what the platform
+    frontend sends); see ``PlatformOrderRefundRequest``.
+
+    Every active parallel card of the order is sent a refund alert email to
+    the return_rework group (contact Topps Now customer service to confirm
+    whether the shipment should be stopped — the email carries a Cancel
+    Shipment button linking to the parallel card's order page). Parallel
+    cards created while the order is already refunded get the same email at
+    submission time instead.
+    """
+    # Outside the try block so the 403 for out-of-scope stores is not
+    # swallowed into a 500 by the generic exception handler below.
+    scoped_store_id = resolve_scoped_store_id(current_user)
+    try:
+        order = order_service.get_order_by_id(session, order_id, store_id=scoped_store_id)
+        if not order:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order with ID '{order_id}' not found",
+            )
+
+        # Refund details: the documented wrapped form (refundData) wins;
+        # otherwise the flat form — the details object sent directly as the
+        # body — is collected from the schema's extra fields.
+        refund_data = request.refundData
+        if refund_data is None:
+            refund_data = dict(request.model_extra or {}) or None
+
+        try:
+            order, alerted = order_service.refund_order(
+                session,
+                order,
+                refund_data=refund_data,
+                initiated_by=current_user.username,
+            )
+        except OrderNotRefundableError as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            )
+
+        return PlatformOrderRefundResponse(
+            success=True,
+            message=(
+                f"Order '{order.order_id}' refunded; {alerted} active parallel "
+                f"card(s) alerted"
+            ),
+            orderId=order.order_id,
+            status=order.status.value,
+            refund=order.refund,
+            parallelCardsAlerted=alerted,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        logger.error(f"[API] Refund order failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to refund order: {str(e)}",
+        )
+
+
+@jwt_router.post("/orders/{order_id}/cancel", response_model=PlatformOrderCancelResponse)
+def platform_cancel_order(
+    order_id: str,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_editor_or_above),
+):
+    """
+    Cancel Order (JWT) - Cancel an order through the QPMN cancel APIs.
+
+    Requires JWT Bearer token with editor or admin role. EDITOR users can
+    only cancel orders belonging to their own store; ADMIN is unrestricted.
+
+    Mirrors the OMS/VFS cancel endpoints: statuses before QPMN review use
+    the order-cancel API (§3.3), printready/printed/produced use the
+    shipment-cancel API (§3.4); shipped/cancelled/refunded orders are
+    rejected (409). On QPMN-confirmed success the order moves to
+    ``cancelled``, OMS/VFS are notified per the platform-initiated rules,
+    and the status-change email fires.
+
+    Primary use: the parallel-card order page's Cancel Shipment button —
+    after the return_rework group confirmed with Topps Now customer service
+    that a refunded base card's parallel card should not ship, the platform
+    frontend shows the base card's refund record and calls this endpoint
+    once the operator confirms the cancellation.
+    """
+    # Outside the try block so the 403 for out-of-scope stores is not
+    # swallowed into a 500 by the generic exception handler below.
+    scoped_store_id = resolve_scoped_store_id(current_user)
+    try:
+        order = order_service.get_order_by_id(session, order_id, store_id=scoped_store_id)
+        if not order:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order with ID '{order_id}' not found",
+            )
+
+        try:
+            order = order_service.cancel_order(
+                session, order, initiated_by=None,
+            )
+        except OrderNotCancellableError as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            )
+        except QPMNCancelError as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(e),
+            )
+
+        return PlatformOrderCancelResponse(
+            success=True,
+            message=f"Order '{order.order_id}' cancelled",
+            orderId=order.order_id,
+            status=order.status.value,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        logger.error(f"[API] Cancel order failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to cancel order: {str(e)}",
         )

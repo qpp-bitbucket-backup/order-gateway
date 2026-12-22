@@ -22,6 +22,7 @@ class OrderStatus(str, Enum):
     SHIPPED = "shipped"
     RETURNING = "returning"
     RETURN_COMPLETED = "returncompleted"
+    REFUNDED = "refunded"
 
 
 class OrderType(str, Enum):
@@ -103,17 +104,23 @@ ORDER_STATE_TRANSITIONS: Dict[OrderStatus, List[OrderStatus]] = {
         OrderStatus.PENDING,      # 人工修復後重試
         OrderStatus.CANCELLED,    # 人工決定取消
     ],
-    # 已出貨：可發起退貨（OMS 退貨 API），否則為終端狀態
+    # 已出貨：可發起退貨（OMS 退貨 API）或退款（platform refund API）
     OrderStatus.SHIPPED: [
         OrderStatus.RETURNING,    # 已出貨訂單退貨中
+        OrderStatus.REFUNDED,     # 已出貨訂單退款
     ],
     # 退貨中：等待退貨完成（完成信號待 QPMN 定義反饋事件後接入）
     OrderStatus.RETURNING: [
         OrderStatus.RETURN_COMPLETED,  # 退貨完成
+        OrderStatus.REFUNDED,     # 退貨中訂單退款
     ],
     # 終端狀態：不可再轉移
     OrderStatus.CANCELLED: [],    # 已取消（終端）
-    OrderStatus.RETURN_COMPLETED: [],  # 退貨完成（終端）
+    OrderStatus.RETURN_COMPLETED: [  # 退貨完成後仍可退款（platform refund API）
+        OrderStatus.REFUNDED,
+    ],
+    # 已退款（終端）：platform refund API 套用後的狀態
+    OrderStatus.REFUNDED: [],    # 已退款（終端）
 }
 
 
@@ -351,4 +358,9 @@ class Order(BaseModel, table=True):
         None,
         sa_column=Column(JSON),
         description="QPMN create-order payload submitted by the last push attempt",
+    )
+    refund: Optional[Dict[str, Any]] = Field(
+        None,
+        sa_column=Column(JSON),
+        description="Refund information (JSON) recorded when the platform refund API is applied; non-NULL means the order has been refunded",
     )

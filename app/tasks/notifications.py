@@ -46,6 +46,18 @@ _PARALLEL_CARD_CANCEL_REMINDER = (
     "packages that have already been received."
 )
 
+# Action reminder carried on the parallel-card refund alert emails
+# (return_rework category rows with to_status=refunded on a PARALLEL_CARD
+# order): the base card was refunded, so a human (Topps Now customer
+# service) must decide whether the parallel card's shipment should be
+# stopped — the email's red "Cancel Shipment" button links to the parallel
+# card's order page for the confirmation.
+_PARALLEL_CARD_REFUND_REMINDER = (
+    "The base card order of this parallel card has been refunded. Please "
+    "contact Topps Now customer service to confirm whether the shipment "
+    "should be stopped before the package leaves."
+)
+
 
 def _latest_return_request(order: Order) -> Optional[Dict[str, Any]]:
     """The return_request payload stored on the newest order_return_requested
@@ -560,6 +572,13 @@ def notify_order_status_email(log_id: int) -> bool:
                 nlog.category == RETURN_REWORK_CATEGORY
                 and nlog.to_status == OrderStatus.CANCELLED.value
             )
+            # A refund alert row (parallel card of a refunded base card):
+            # needs the order to confirm the PARALLEL_CARD type before
+            # rendering the Topps Now reminder + Cancel Shipment button.
+            is_parallel_card_refund_alert = (
+                nlog.category == RETURN_REWORK_CATEGORY
+                and nlog.to_status == OrderStatus.REFUNDED.value
+            )
             store_id = nlog.store_id
             order = None
             need_order = bool(nlog.order_id) and (
@@ -567,6 +586,7 @@ def notify_order_status_email(log_id: int) -> bool:
                 or nlog.to_status == OrderStatus.COOLING_OFF.value
                 or is_return_flow
                 or is_cancel_category_row
+                or is_parallel_card_refund_alert
             )
             if need_order:
                 order = session.exec(
@@ -623,14 +643,42 @@ def notify_order_status_email(log_id: int) -> bool:
                     f"{settings.ADMIN_BASE_URL.rstrip('/')}/admin/orders/show/{nlog.order_id}"
                 )
 
+            # Parallel-card refund alert rows swap the neutral "View Details"
+            # button for a red "Cancel Shipment" button linking to the same
+            # parallel-card order page — the recipient opens the page and
+            # confirms the cancellation there (view_url is blanked so the
+            # same link is not rendered as two buttons). The subject also
+            # switches from the generic status-change form to a dedicated
+            # wording naming the parallel card and its refunded parent.
+            refund_action_label = ""
+            refund_action_url = ""
+            refund_subject_override = ""
+            if (
+                is_parallel_card_refund_alert
+                and order
+                and order.type == OrderType.PARALLEL_CARD
+            ):
+                refund_display_id = nlog.source_order_id or nlog.order_id or ""
+                refund_subject_override = (
+                    f"[REFUND] Parallel Card Order [{refund_display_id}] "
+                    f"Parent Order has been refunded."
+                )
+                if view_url:
+                    refund_action_label = "Cancel Shipment"
+                    refund_action_url = view_url
+                    view_url = ""
+
             # Type-based rows (return_rework) tag the subject so recipients
             # can filter after-sales mail: [RETURN] for return-flow
             # transitions and return-triggered parallel-card cancels,
-            # [REWORK] for rework-order status changes. The severity level
-            # token is kept either way.
+            # [REFUND] for parallel-card refund alerts, [REWORK] for
+            # rework-order status changes. The severity level token is kept
+            # either way.
             subject_prefix = ""
             if nlog.category:
-                if nlog.to_status in (
+                if nlog.to_status == OrderStatus.REFUNDED.value:
+                    subject_prefix = "[REFUND] "
+                elif nlog.to_status in (
                     OrderStatus.RETURNING.value,
                     OrderStatus.RETURN_COMPLETED.value,
                 ):
@@ -735,8 +783,21 @@ def notify_order_status_email(log_id: int) -> bool:
                         if is_cancel_category_row
                         and order
                         and order.type == OrderType.PARALLEL_CARD
-                        else ""
+                        else (
+                            _PARALLEL_CARD_REFUND_REMINDER
+                            if is_parallel_card_refund_alert
+                            and order
+                            and order.type == OrderType.PARALLEL_CARD
+                            else ""
+                        )
                     ),
+                    action_label=refund_action_label,
+                    action_url=refund_action_url,
+                    subject_override=refund_subject_override,
+                    # the alert row's from/to values are alert metadata, not
+                    # a transition of the parallel card itself — hide the
+                    # Status Change row on refund alert emails
+                    show_status_change=not bool(refund_subject_override),
                 )
 
             failed = [

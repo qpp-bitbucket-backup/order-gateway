@@ -193,6 +193,69 @@ def enqueue_return_rework_category_email(
     return category_log.id
 
 
+def enqueue_parallel_card_refund_email(
+    session: Session,
+    parallel_card: Order,
+    base_order: Order,
+) -> Optional[int]:
+    """
+    Persist and dispatch the "parallel card of a refunded base card" alert
+    email to the ``return_rework`` group.
+
+    The row rides the SAME mechanism as the other category rows
+    (``NotificationEmailLog`` with category ``return_rework`` +
+    ``notify_order_status_email``), but carries the alert's own semantics:
+    ``order_id`` / ``source_order_id`` point at the PARALLEL CARD (so the
+    email's action button links to the parallel card's order page), while
+    ``to_status='refunded'`` marks the row as a refund alert — the
+    ``notify_order_status_email`` task renders the Topps-Now-confirmation
+    reminder and the red "Cancel Shipment" button for exactly this shape.
+    ``from_status`` records the parallel card's status when the alert fired.
+
+    No order status changes, no VFS/OMS postback: the decision whether to
+    stop the shipment is made by a human (Topps Now customer service), not
+    by the gateway. Call after the triggering write (the base card's refund
+    transition, or the parallel card's creation) has been committed. Returns
+    the category log id, or ``None`` when the alert is muted.
+    """
+    to_status = OrderStatus.REFUNDED
+    if to_status in EMAIL_MUTED_STATUSES:
+        return None
+
+    # Lazy import: tasks.notifications pulls in the task graph (and would
+    # circularly import services through app.tasks.orders) — same pattern as
+    # enqueue_status_change_email above.
+    from app.tasks.notifications import notify_order_status_email
+
+    message = (
+        f"Base card order {base_order.source_order_id} has been refunded. "
+        f"This parallel card order was received for a refunded base card — "
+        f"please contact Topps Now customer service to confirm whether the "
+        f"shipment should be stopped."
+    )
+    category_log = NotificationEmailLog(
+        order_id=parallel_card.order_id,
+        source_order_id=parallel_card.source_order_id,
+        store_id=parallel_card.store_id,
+        from_status=parallel_card.status.value,
+        to_status=to_status.value,
+        level=status_notification_level(to_status).value,
+        category=RETURN_REWORK_CATEGORY,
+        message=message[:1000],
+        process_status=WebhookProcessStatus.RECEIVED,
+    )
+    session.add(category_log)
+    session.commit()
+    session.refresh(category_log)
+    notify_order_status_email.delay(log_id=category_log.id)
+    logger.info(
+        "[notify] Parallel-card refund alert email dispatched for parallel "
+        "card %s (base card %s, log %s)",
+        parallel_card.order_id, base_order.source_order_id, category_log.id,
+    )
+    return category_log.id
+
+
 def resolve_notification_recipients(
     notification_config: Optional[Dict[str, Any]],
     level,

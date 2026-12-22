@@ -206,6 +206,11 @@ def render_order_status_email(
     cooling_off_seconds: Optional[int] = None,
     shipments: Optional[List[Dict[str, Any]]] = None,
     reminder: str = "",
+    action_label: str = "",
+    action_url: str = "",
+    action_color: str = "#c10d0d",
+    subject_override: str = "",
+    show_status_change: bool = True,
 ) -> Tuple[str, str, str]:
     """
     Render the order status change notification email.
@@ -233,6 +238,25 @@ def render_order_status_email(
     email to tell the after-sales team to coordinate with Topps customer
     service about the already-received special card packages; omitted when
     empty.
+
+    *action_label* / *action_url* render a second, custom-coloured action
+    button after the reminder (same recipe as View Details but with
+    ``action_color`` — default alert red) — used by the parallel-card
+    refund alert email's "Cancel Shipment" button linking to the parallel
+    card's order page; omitted when either value is empty. When
+    ``action_url`` equals ``view_url`` the caller should pass ``view_url``
+    empty so the page link is not rendered twice.
+
+    *subject_override* replaces the default subject line entirely (used
+    verbatim, no prefix/level token added) — used by the parallel-card
+    refund alert email, whose subject reads "Parallel Card Order [{id}]
+    Parent Order has been refunded." instead of the generic
+    status-change form; omitted when empty.
+
+    *show_status_change* controls the "Status Change" detail row — hidden
+    (False) for the parallel-card refund alert email, whose row values are
+    alert metadata rather than a real transition of the parallel card (its
+    own status never changes; it is the base card that was refunded).
     """
     level_token = escape((level or "info").upper())
     # Newly created orders enter their first status with no previous one
@@ -241,13 +265,19 @@ def render_order_status_email(
     from_label = from_status or "new"
     display_id = source_order_id or order_id
     to_label = _STATUS_DISPLAY_NAMES.get(to_status or "", (to_status or "").replace("_", " ").title())
-    subject = f"{subject_prefix}[{level_token}] Order {display_id} {to_label}".rstrip()
+    if subject_override:
+        subject = subject_override
+    else:
+        subject = f"{subject_prefix}[{level_token}] Order {display_id} {to_label}".rstrip()
 
     fields = [
         ("Order ID", order_id),
         ("Source Order ID", source_order_id),
         ("Store", store_name),
-        ("Status Change", f"{from_label} -> {to_status}"),
+    ]
+    if show_status_change:
+        fields.append(("Status Change", f"{from_label} -> {to_status}"))
+    fields += [
         (
             "Cooling-off Period",
             _format_duration(cooling_off_seconds) if cooling_off_seconds else "",
@@ -302,6 +332,7 @@ def render_order_status_email(
         + shipments_text
         + (f"\nREMINDER: {reminder}" if reminder else "")
         + (f"\nView Details: {view_url}" if view_url else "")
+        + (f"\n{action_label}: {action_url}" if action_label and action_url else "")
         + "\n"
     )
 
@@ -325,6 +356,16 @@ def render_order_status_email(
             f'style="display:inline-block;padding:10px 24px;'
             f'background-color:#4f46e5;color:#ffffff;text-decoration:none;'
             f'border-radius:4px;">View Details</a></p>'
+        )
+    # Custom action button (e.g. the refund alert's red "Cancel Shipment"):
+    # identical recipe, caller-chosen colour and label.
+    if action_label and action_url:
+        button_html += (
+            f'<p><a href="{escape(action_url)}" '
+            f'style="display:inline-block;padding:10px 24px;'
+            f'background-color:{action_color};color:#ffffff;'
+            f'text-decoration:none;border-radius:4px;">'
+            f'{escape(action_label)}</a></p>'
         )
     # Amber action callout for the parallel-card cancel reminder (and any
     # future action item): visually distinct from the neutral detail table.
