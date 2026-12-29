@@ -67,6 +67,8 @@ from app.services.order import (
     REORDERABLE_PARENT_STATUSES,
     parse_parallel_card_id,
     parallel_card_item_barcode,
+    detect_parallel_card_pack_type,
+    resolve_packtype_parallel_card,
 )
 from app.services.client import client_service
 from app.services.order_notifications import (
@@ -410,6 +412,15 @@ def _validation_failed(validations: List[Dict[str, str]]) -> JSONResponse:
     )
 
 
+def _duplicate_source_order_id(message: str = "Source Order ID already exists") -> JSONResponse:
+    """Build the SiteFlow-compatible 400 "id already exists" rejection (the
+    duplicate-id twin of ``_validation_failed``)."""
+    return _validation_failed([{
+        "path": "orderData.sourceOrderId",
+        "message": message,
+    }])
+
+
 @router.post("/order/validate", response_model=OrderValidationResponse)
 def validate_order(
     request: OrderValidationRequest,
@@ -425,6 +436,13 @@ def validate_order(
     - Required components present
     - Valid shipping information
     - File accessibility (if fetch=true)
+
+    Parallel-card submissions (legacy id format OR the 2026-12 packType
+    rule: base-shaped sourceOrderId + items[].components[].attributes
+    .packType == PARALLEL_CARD_PACK_TYPE) skip items/shipments validation
+    — same as submit_order — and the duplicate check keys on the
+    constructed stored id ("{base}-{version}_S{shipping}") for packType
+    cards, so validation predicts the submit outcome.
 
     Returns validation result without persisting the order.
     """
@@ -454,36 +472,105 @@ def validate_order(
     # Perform validation logic
     validation_errors: list = []
 
+    # NEW parallel-card rule (2026-12): same detection as submit_order —
+    # a base-shaped sourceOrderId (no "{sep}{version}" segment) plus any
+    # items[].components[].attributes.packType ==
+    # PARALLEL_CARD_PACK_TYPE ("P99") marks a parallel card. Runs BEFORE
+    # the duplicate check: the stripped base id equals the base card's
+    # stored id and would flag a false duplicate; when the card resolves,
+    # the duplicate key becomes the constructed stored id
+    # ("{base}-{version}_S{shipping}"). A failed resolution is reported
+    # as the same reason the submission would be rejected for —
+    # validation must predict the submit outcome.
+    packtype_parallel = None
+    if (
+        not parse_parallel_card_id(request.orderData.sourceOrderId)
+        and detect_parallel_card_pack_type(request.orderData.items)
+    ):
+        packtype_parallel = resolve_packtype_parallel_card(
+            session,
+            request.orderData.sourceOrderId,
+            store_id=store_id,
+        )
+        if not packtype_parallel["ok"]:
+            logger.warning(
+                "[validate_order] Parallel card submission '%s' rejected: %s",
+                request.orderData.sourceOrderId, packtype_parallel["error"],
+            )
+            validation_errors.append(
+                _error(
+                    ["orderData", "sourceOrderId"],
+                    packtype_parallel["error"],
+                    "value_error",
+                    request.orderData.sourceOrderId,
+                )
+            )
+        else:
+            logger.info(
+                "[validate_order] Parallel card detected via packType "
+                "'%s': sourceOrderId '%s' would be stored as '%s' (version %s, base %s)",
+                settings.PARALLEL_CARD_PACK_TYPE,
+                request.orderData.sourceOrderId,
+                packtype_parallel["stored_id"],
+                packtype_parallel["version"],
+                packtype_parallel["base_id"],
+            )
+
     # Check for duplicate source_order_id, comparing the main part of the
     # submitted id (VFS "_S<shipment>" suffix stripped — same rule as
-    # submit_order, so validation predicts the submit outcome).
+    # submit_order, so validation predicts the submit outcome). A resolved
+    # packType parallel card keys on its constructed stored id instead. A
+    # packType submission that FAILED to resolve already carries its
+    # actionable error (order already exists / unknown base / no suffix)
+    # — the base-card duplicate check is skipped so it does not add a
+    # misleading second "Source Order ID already exists" hit against the
+    # base card itself.
     # CANCELLED/ERRORED orders are excluded — see order_service.check_duplicate.
-    existing_order = order_service.check_duplicate(
-        session,
-        source_order_id=_strip_vfs_shipment_suffix(request.orderData.sourceOrderId),
-        store_id=store_id,
-    )
-    if existing_order:
-        validation_errors.append(
-            _error(
-                ["orderData", "sourceOrderId"],
-                "Source Order ID already exists",
-                "value_error",
-                request.orderData.sourceOrderId,
-            )
+    if packtype_parallel is None or packtype_parallel["ok"]:
+        duplicate_key = (
+            packtype_parallel["stored_id"]
+            if packtype_parallel
+            else _strip_vfs_shipment_suffix(request.orderData.sourceOrderId)
         )
+        existing_order = order_service.check_duplicate(
+            session,
+            source_order_id=duplicate_key,
+            store_id=store_id,
+        )
+        if existing_order:
+            validation_errors.append(
+                _error(
+                    ["orderData", "sourceOrderId"],
+                    "Source Order ID already exists",
+                    "value_error",
+                    request.orderData.sourceOrderId,
+                )
+            )
 
-    # Parallel-card detection: a sourceOrderId of the form "aaaaaaa[-_]b_Sccccc"
-    # (base-card id + "-"/"_" + version + "_S" + shipping number, e.g.
-    # "CN-TEST20260811-1_S1055552" or "IVAN-TEST-0004_1_S10098923"). When the
-    # base-card part matches an existing order in the same store,
-    # items/shipments validation is skipped entirely.
-    parallel_parent = order_service.find_parallel_card_parent(
-        session,
-        source_order_id=request.orderData.sourceOrderId,
-        store_id=store_id,
-    )
-    if parallel_parent:
+    # Parallel-card detection, legacy rule: a sourceOrderId of the form
+    # "aaaaaaa[-_]b_Sccccc" (base-card id + "-"/"_" + version + "_S" +
+    # shipping number, e.g. "CN-TEST20260811-1_S1055552" or
+    # "IVAN-TEST-0004_1_S10098923"). When the base-card part matches an
+    # existing order in the same store, items/shipments validation is
+    # skipped entirely. (New-rule packType cards were resolved above.)
+    if packtype_parallel and packtype_parallel["ok"]:
+        parallel_parent = packtype_parallel["parent"]
+        logger.info(
+            "[validate_order] Parallel card order detected: sourceOrderId '%s' "
+            "matches base card order %s ('%s', version %s, shipping %s) — skipping items/shipments validation",
+            packtype_parallel["stored_id"],
+            parallel_parent.order_id,
+            parallel_parent.source_order_id,
+            packtype_parallel["version"],
+            packtype_parallel["shipping"],
+        )
+    else:
+        parallel_parent = order_service.find_parallel_card_parent(
+            session,
+            source_order_id=request.orderData.sourceOrderId,
+            store_id=store_id,
+        )
+    if packtype_parallel is None and parallel_parent:
         _, version, shipping_no = parse_parallel_card_id(request.orderData.sourceOrderId)
         logger.info(
             "[validate_order] Parallel card order detected: sourceOrderId '%s' "
@@ -495,7 +582,12 @@ def validate_order(
             shipping_no,
         )
 
-    if not parallel_parent:
+    # Items/shipments validation is skipped for parallel-card submissions
+    # — both rules: a resolved card (parallel_parent set) AND a packType
+    # submission that failed to resolve (the sourceOrderId error above is
+    # the actionable one; SKU errors on a parallel-card payload would only
+    # mislead, since submit_order skips them too).
+    if not parallel_parent and packtype_parallel is None:
         # Validate items
         for idx, item in enumerate(request.orderData.items):
             item_loc = ["orderData", "items", idx]
@@ -688,24 +780,39 @@ def submit_order(
     SiteFlow-compatible validation error listing the offending component
     paths. Skipped for parallel card orders.
 
-    **Parallel card orders:** When `sourceOrderId` follows the format
-    `aaaaaaa[-_]b_Sccccc` — `aaaaaaa` being the `sourceOrderId` of an existing
-    base card order, `b` a version number (separated by `-` or `_`) and
-    `ccccc` a shipping number, e.g. `CN-TEST20260811-1_S1055552` or
-    `IVAN-TEST-0004_1_S10098923` — the order is treated as a parallel card:
-    `items` and `shipments` in the payload are not validated. Parallel card
-    payloads still carry items — the schema-level requirement (at least one
-    item) is unchanged. The base card lookup is store-scoped, so a parallel
-    card must reference a base card order from the same store. If the id
-    matches the parallel-card format but no base card order exists, the
-    request is rejected with HTTP **400** (SiteFlow-compatible validation
-    error).
+    **Parallel card orders:** Two submission formats are recognised.
 
-    **Parallel card version chain:** Submitting version N (N >= 2) requires
-    the previous version (same base card, same shipping number, e.g.
-    `base-1_Sxxxx` when submitting `base-2_Sxxxx`) to already exist and be
-    cancelled. A missing previous version is rejected ("was not submitted"),
-    and an active previous version is rejected ("still being processed").
+    *Legacy format* — `sourceOrderId` follows `aaaaaaa[-_]b_Sccccc` —
+    `aaaaaaa` being the `sourceOrderId` of an existing base card order, `b`
+    a version number (separated by `-` or `_`) and `ccccc` a shipping
+    number, e.g. `CN-TEST20260811-1_S1055552` or `IVAN-TEST-0004_1_S10098923`.
+    Submitting version N (N >= 2) requires the previous version (same base
+    card, same shipping number) to already exist and be cancelled; a missing
+    previous version is rejected ("was not submitted"), and an active
+    previous version is rejected ("still being processed").
+
+    *New format (2026-12 rule)* — VFS submits the parallel card with a
+    `sourceOrderId` identical in shape to a base card (`aaaaaaa_Sccccc`,
+    no version segment) and marks it via any
+    `items[].components[].attributes.packType` equal to
+    `PARALLEL_CARD_PACK_TYPE` ("P99", configurable via environment). The
+    gateway stores the card under `aaaaaaa-{version}_Sccccc` where
+    `version` is the sequential count of the base card's parallel cards
+    (max existing version + 1) — the same stored-id shape as the legacy
+    format, so parent lookups, cascade cancels, refund alerts and the OMS
+    `orderNo` tail (which keeps reporting the full tailed id) work
+    identically. The submission must carry the `_S<shipment>` suffix and
+    reference an existing active base card order in the same store;
+    otherwise it is rejected with HTTP **400**. Retrying the same
+    submission (same base + shipment number) is rejected as a duplicate.
+
+    In both formats `items` and `shipments` in the payload are not
+    validated. Parallel card payloads still carry items — the schema-level
+    requirement (at least one item) is unchanged. The base card lookup is
+    store-scoped, so a parallel card must reference a base card order from
+    the same store. If the id matches the parallel-card format but no base
+    card order exists, the request is rejected with HTTP **400**
+    (SiteFlow-compatible validation error).
     """
     _log_request(_POST_ORDER_ENDPOINT, request.model_dump(), http_request=http_request)
     # Release-platform routing (stage testing): sourceOrderId carrying the
@@ -744,6 +851,56 @@ def submit_order(
                 request.orderData.sourceOrderId, source_order_id,
             )
 
+        # NEW parallel-card rule (2026-12): VFS now submits parallel cards
+        # with a sourceOrderId identical in shape to a base card
+        # ("<base>_S<shipment>", no "{sep}{version}" segment), marking them
+        # via items[].components[].attributes.packType ==
+        # PARALLEL_CARD_PACK_TYPE ("P99"). Only ids WITHOUT the legacy
+        # version segment reach this branch (the legacy format below stays
+        # fully supported for compatibility) — and it must run BEFORE the
+        # duplicate check: the stripped base id equals the base card's
+        # stored id, so the normal base-order idempotency check would
+        # reject the parallel card outright. The stored id is rebuilt as
+        # "{base}-{version}_S{shipping}" (version = the base's sequential
+        # parallel-card count), keeping every downstream rule on the legacy
+        # stored-id format; status notifications then carry the full tailed
+        # id exactly as before (oms_notification_order_no).
+        packtype_parallel = None
+        if (
+            not parse_parallel_card_id(request.orderData.sourceOrderId)
+            and detect_parallel_card_pack_type(request.orderData.items)
+        ):
+            packtype_parallel = resolve_packtype_parallel_card(
+                session,
+                request.orderData.sourceOrderId,
+                store_id=store_id,
+            )
+            if not packtype_parallel["ok"]:
+                if packtype_parallel["kind"] == "duplicate":
+                    logger.warning(
+                        "[submit_order] Parallel card submission '%s' rejected: %s",
+                        request.orderData.sourceOrderId, packtype_parallel["error"],
+                    )
+                    return _duplicate_source_order_id(packtype_parallel["error"])
+                logger.warning(
+                    "[submit_order] Parallel card submission '%s' rejected: %s",
+                    request.orderData.sourceOrderId, packtype_parallel["error"],
+                )
+                return _validation_failed([{
+                    "path": "orderData.sourceOrderId",
+                    "message": packtype_parallel["error"],
+                }])
+            source_order_id = packtype_parallel["stored_id"]
+            logger.info(
+                "[submit_order] Parallel card detected via packType "
+                "'%s': sourceOrderId '%s' stored as '%s' (version %s, base %s)",
+                settings.PARALLEL_CARD_PACK_TYPE,
+                request.orderData.sourceOrderId,
+                source_order_id,
+                packtype_parallel["version"],
+                packtype_parallel["base_id"],
+            )
+
         # Check for duplicate (idempotency)
         existing_order = order_service.check_duplicate(
             session,
@@ -772,37 +929,51 @@ def submit_order(
                 content=error_resp.model_dump(),
             )
 
-        # Parallel-card detection: a sourceOrderId of the form "aaaaaaa[-_]b_Sccccc"
-        # (base-card id + "-"/"_" + version + "_S" + shipping number, e.g.
-        # "CN-TEST20260811-1_S1055552" or "IVAN-TEST-0004_1_S10098923"). When the
-        # base-card part matches an existing order in the same store,
-        # items/shipments validation is skipped entirely — the payload itself
-        # still carries items (schema-level requirement). A sourceOrderId that
-        # follows the pattern but has no matching base card order is rejected.
+        # Parallel-card detection, legacy rule: a sourceOrderId of the form
+        # "aaaaaaa[-_]b_Sccccc" (base-card id + "-"/"_" + version + "_S" +
+        # shipping number, e.g. "CN-TEST20260811-1_S1055552" or
+        # "IVAN-TEST-0004_1_S10098923"). When the base-card part matches an
+        # existing order in the same store, items/shipments validation is
+        # skipped entirely — the payload itself still carries items
+        # (schema-level requirement). A sourceOrderId that follows the
+        # pattern but has no matching base card order is rejected.
+        # (New-rule packType cards were already resolved above and carry
+        # their parent in packtype_parallel.)
         parallel_card_parts = parse_parallel_card_id(request.orderData.sourceOrderId)
-        parallel_parent = order_service.find_parallel_card_parent(
-            session,
-            source_order_id=request.orderData.sourceOrderId,
-            store_id=store_id,
-        )
+        if packtype_parallel is not None:
+            parallel_parent = packtype_parallel["parent"]
+        else:
+            parallel_parent = order_service.find_parallel_card_parent(
+                session,
+                source_order_id=request.orderData.sourceOrderId,
+                store_id=store_id,
+            )
         if parallel_parent:
-            base_source_order_id, version, shipping_no = parallel_card_parts
+            if packtype_parallel is not None:
+                base_source_order_id = packtype_parallel["base_id"]
+                version = str(packtype_parallel["version"])
+                shipping_no = packtype_parallel["shipping"]
+            else:
+                base_source_order_id, version, shipping_no = parallel_card_parts
             logger.info(
                 "[submit_order] Parallel card order detected: sourceOrderId '%s' "
                 "matches base card order %s ('%s', version %s, shipping %s) — skipping items/shipments validation",
-                request.orderData.sourceOrderId,
+                source_order_id,
                 parallel_parent.order_id,
                 parallel_parent.source_order_id,
                 version,
                 shipping_no,
             )
-            # Version chain rule: submitting version N (N >= 2) requires the
-            # previous version of the same base card AND shipping number to
-            # already exist and be cancelled. Otherwise the submission is
-            # rejected — a missing predecessor will never be cancelled, and a
-            # still-active predecessor is exactly the double-production this
-            # check exists to prevent.
-            if int(version) >= 2:
+            # Version chain rule (LEGACY format only): submitting version N
+            # (N >= 2) requires the previous version of the same base card
+            # AND shipping number to already exist and be cancelled.
+            # Otherwise the submission is rejected — a missing predecessor
+            # will never be cancelled, and a still-active predecessor is
+            # exactly the double-production this check exists to prevent.
+            # New-rule cards skip this: their version number is the base's
+            # sequential parallel-card count, not a rework of version N-1,
+            # so an active predecessor is legitimate coexistence.
+            if packtype_parallel is None and int(version) >= 2:
                 prev_version = int(version) - 1
                 # The version separator may be "-" or "_" — accept either form.
                 prev_ids = {
@@ -914,9 +1085,12 @@ def submit_order(
             order_type=OrderType.PARALLEL_CARD if parallel_parent else OrderType.BASE_CARD,
         )
 
-        # Record the parallel-card link on the created order's logs
+        # Record the parallel-card link on the created order's logs. The
+        # version/shipping are parsed from the STORED id — legacy-format
+        # submissions and new-rule packType cards (whose submitted id has
+        # no version segment) both resolve through it.
         if parallel_parent:
-            _, version, shipping_no = parse_parallel_card_id(request.orderData.sourceOrderId)
+            _, version, shipping_no = parse_parallel_card_id(source_order_id)
             order_service.append_log(
                 order, "parallel_card_detected",
                 f"Parallel card (version {version}, shipping {shipping_no}) of "

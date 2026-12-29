@@ -419,6 +419,220 @@ def parse_parallel_card_id(source_order_id: str) -> Optional[Tuple[str, str, str
     return match.group(1), match.group(2), match.group(3)
 
 
+# New VFS parallel-card submission format (2026-12 rule change): VFS sends
+# the parallel card with a sourceOrderId identical in shape to a base card
+# ("<base>_S<shipment>", no "{sep}{version}" segment) and marks it via
+# items[].components[].attributes.packType == settings.PARALLEL_CARD_PACK_TYPE
+# ("P99" by default). Detection + id construction live here; the STORED id
+# is rebuilt as "{base}-{version}_S{shipping}" (version = sequential count
+# of the base's parallel cards), so every downstream rule keyed on the
+# legacy stored-id format (find_parallel_card_parent / cascade cancel /
+# refund alerts / OMS orderNo tails / parallelCardShipment parsing) keeps
+# working unchanged.
+_VFS_SHIPMENT_TAIL_RE = re.compile(r"^(.+)_S(\d+)$")
+
+
+def detect_parallel_card_pack_type(items: Any) -> bool:
+    """
+    True when any line item's component carries
+    ``attributes.packType`` equal to the configured parallel-card code
+    (``PARALLEL_CARD_PACK_TYPE``, default "P99").
+
+    *items* is the order's line items — Pydantic ``OrderItem`` objects or
+    their ``model_dump()`` dicts; components/attributes are read from
+    either shape. Empty/missing attributes never match.
+    """
+    code = (settings.PARALLEL_CARD_PACK_TYPE or "").strip()
+    if not code:
+        return False
+    for item in items or []:
+        comps = (
+            item.get("components")
+            if isinstance(item, dict)
+            else getattr(item, "components", None)
+        ) or []
+        for comp in comps:
+            attrs = (
+                comp.get("attributes")
+                if isinstance(comp, dict)
+                else getattr(comp, "attributes", None)
+            ) or {}
+            if str(attrs.get("packType") or "").strip() == code:
+                return True
+    return False
+
+
+def resolve_packtype_parallel_card(
+    session: Session,
+    submitted_source_order_id: str,
+    store_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve a new-rule parallel-card submission into its stored id.
+
+    Input: the RAW VFS sourceOrderId ("<base>_S<shipment>" — same shape a
+    base card uses, which is exactly why packType detection is needed).
+    The gateway stores the card under the legacy format
+    ``"{base}-{version}_S{shipping}"`` where ``version`` is the sequential
+    count of the base card's parallel cards (max existing version + 1, so
+    cancelled/soft-deleted predecessors never cause id reuse).
+
+    Returns a result dict. ``ok=True`` carries ``base_id`` / ``shipping`` /
+    ``version`` / ``stored_id`` / ``parent`` (the base card Order).
+    ``ok=False`` carries ``kind`` — "no_suffix" (the id has no ``_S``
+    shipment tail, so a parseable stored id cannot be built), "no_base"
+    (no active base card order for the stripped base id in this store) or
+    "duplicate" (an active parallel card of this base already exists with
+    the same shipping number — a VFS retry) — plus ``error`` with the
+    caller-facing message and, for duplicates, ``dup_order``.
+    """
+    match = _VFS_SHIPMENT_TAIL_RE.match(submitted_source_order_id)
+    if not match:
+        return {
+            "ok": False,
+            "kind": "no_suffix",
+            "error": (
+                f"Parallel card sourceOrderId '{submitted_source_order_id}' is "
+                f"missing the '_S<shipment number>' suffix — the stored "
+                f"parallel-card id cannot be constructed"
+            ),
+        }
+    base_id, shipping_no = match.group(1), match.group(2)
+
+    # The base card lookup mirrors find_parallel_card_parent's base query:
+    # exact source_order_id match, active rows only, live (non-cancelled)
+    # version first.
+    def _lookup_base(live_only: bool) -> Optional[Order]:
+        query = select(Order).where(
+            Order.source_order_id == base_id,
+            Order.is_active.is_(True),
+        )
+        if live_only:
+            query = query.where(Order.status != OrderStatus.CANCELLED)
+        if store_id:
+            query = query.where(Order.store_id == store_id)
+        return session.exec(
+            query.order_by(Order.created_at.desc(), Order.id.desc())
+        ).first()
+
+    parent = _lookup_base(live_only=True) or _lookup_base(live_only=False)
+    if not parent:
+        return {
+            "ok": False,
+            "kind": "no_base",
+            "error": (
+                f"Parallel card order references unknown base card order "
+                f"'{base_id}' (no active order with that sourceOrderId in "
+                f"this store)"
+            ),
+        }
+
+    # Idempotency: a VFS retry of the same submission must NOT mint a new
+    # version — an order with the same base order number + shipment number
+    # already exists, which submit/validate report as an "order already
+    # exists" rejection (same shape as the base-card duplicate error).
+    dup = find_parallel_card_by_shipping(session, base_id, shipping_no, store_id=store_id)
+    if dup:
+        return {
+            "ok": False,
+            "kind": "duplicate",
+            "error": (
+                f"Order already exists: a parallel card with base order "
+                f"number '{base_id}' and shipment number '{shipping_no}' "
+                f"has already been submitted "
+                f"(stored sourceOrderId '{dup.source_order_id}', "
+                f"order_id '{dup.order_id}')"
+            ),
+            "dup_order": dup,
+        }
+
+    version = next_parallel_card_version(session, base_id, store_id=store_id)
+    stored_id = f"{base_id}-{version}_S{shipping_no}"
+    return {
+        "ok": True,
+        "base_id": base_id,
+        "shipping": shipping_no,
+        "version": version,
+        "stored_id": stored_id,
+        "parent": parent,
+    }
+
+
+def strip_parallel_card_description_suffix(description: str) -> str:
+    """Remove the trailing parallel-card mark from an item description.
+
+    VFS marks parallel-card line items by appending the configured code to
+    the description (``"<pack ref>-P99"``, mirroring the components'
+    ``attributes.packType`` mark). The gateway strips that suffix at intake
+    so the stored description stays the plain product ref — packing
+    labels, return emails and QPMN payloads then show it without the
+    parallel-card mark. Only a TRAILING ``-{PARALLEL_CARD_PACK_TYPE}`` is
+    removed; the suffix is derived from the same environment-configured
+    code that drives packType detection, so one setting changes both.
+    """
+    code = (settings.PARALLEL_CARD_PACK_TYPE or "").strip()
+    text = str(description or "")
+    suffix = f"-{code}"
+    if code and text.endswith(suffix):
+        return text[: -len(suffix)]
+    return text
+
+
+def find_parallel_card_by_shipping(
+    session: Session,
+    base_source_order_id: str,
+    shipping_no: str,
+    store_id: Optional[str] = None,
+) -> Optional[Order]:
+    """The live parallel card of *base* whose stored id carries the given
+    ``_S<shipping>`` segment (any version), or None — the idempotency check
+    for new-rule submissions (same base + same shipment number = retry).
+
+    CANCELLED / ERRORED cards are excluded, mirroring the legacy
+    ``check_duplicate`` semantics (terminal-failed orders free the id): a
+    cancelled card may be re-produced, landing on the next version number."""
+    query = select(Order).where(
+        Order.type == OrderType.PARALLEL_CARD,
+        Order.source_order_id.like(f"{base_source_order_id}%"),
+        Order.status.not_in([OrderStatus.CANCELLED, OrderStatus.ERRORED]),
+        Order.is_active.is_(True),
+    )
+    if store_id:
+        query = query.where(Order.store_id == store_id)
+    for row in session.exec(query).all():
+        parsed = parse_parallel_card_id(row.source_order_id)
+        if parsed and parsed[0] == base_source_order_id and parsed[2] == shipping_no:
+            return row
+    return None
+
+
+def next_parallel_card_version(
+    session: Session,
+    base_source_order_id: str,
+    store_id: Optional[str] = None,
+) -> int:
+    """The next sequential version number for a new parallel card of
+    *base*: max existing version + 1 (1 when the base has no parallel cards
+    yet). Deliberately counts cancelled and soft-deleted cards too — the
+    sequence must stay monotonic so a constructed
+    ``{base}-{version}_S{shipping}`` id is always fresh."""
+    query = select(Order).where(
+        Order.type == OrderType.PARALLEL_CARD,
+        Order.source_order_id.like(f"{base_source_order_id}%"),
+    )
+    if store_id:
+        query = query.where(Order.store_id == store_id)
+    versions = []
+    for row in session.exec(query).all():
+        parsed = parse_parallel_card_id(row.source_order_id)
+        if parsed and parsed[0] == base_source_order_id:
+            try:
+                versions.append(int(parsed[1]))
+            except ValueError:
+                pass
+    return max(versions, default=0) + 1
+
+
 def oms_order_no(source_order_id: Optional[str]) -> str:
     """The OMS-facing order number for a stored *source_order_id*.
 
@@ -825,6 +1039,15 @@ class OrderService:
         externalOrderNumber unique even for cancelled orders. First
         submissions (no predecessors) stay at version 1.
 
+        PARALLEL_CARD orders are the exception: their version number is
+        embedded in the stored id ("{base}-{version}_S{shipping}") and each
+        card's id is unique, so the same-id predecessor lookup would always
+        derive 1. Instead the version field is taken from the id's version
+        segment — the base card's sequential parallel-card count for
+        new-rule (packType) submissions, the submitted segment for legacy
+        ones — keeping ``Order.version`` consistent with the version No
+        in sourceOrderId.
+
         *files* pre-populates ``order.files`` (rework orders reuse the
         parent's QPMN file-library entries instead of re-downloading the
         expired OSS URLs in items[].components[].path; publish_order skips
@@ -841,13 +1064,25 @@ class OrderService:
         order_id = str(uuid.uuid4())
 
         if version is None:
-            predecessor_query = select(func.max(Order.version)).where(
-                Order.source_order_id == source_order_id
-            )
-            if store_id:
-                predecessor_query = predecessor_query.where(Order.store_id == store_id)
-            max_version = session.exec(predecessor_query).first()
-            version = (max_version or 0) + 1
+            if order_type == OrderType.PARALLEL_CARD:
+                # Parallel cards: version comes from the id's version
+                # segment ("{base}-{N}_S{shipping}") so Order.version stays
+                # consistent with the version No in sourceOrderId — the
+                # same-id predecessor lookup would always derive 1 (each
+                # card's id is unique).
+                parsed = parse_parallel_card_id(source_order_id)
+                try:
+                    version = int(parsed[1]) if parsed else 1
+                except ValueError:
+                    version = 1
+            else:
+                predecessor_query = select(func.max(Order.version)).where(
+                    Order.source_order_id == source_order_id
+                )
+                if store_id:
+                    predecessor_query = predecessor_query.where(Order.store_id == store_id)
+                max_version = session.exec(predecessor_query).first()
+                version = (max_version or 0) + 1
 
         # create_order sets the initial RECEIVED on the constructor (not via
         # record_status_change, which only fits transitions of a persisted
@@ -856,6 +1091,20 @@ class OrderService:
         # no previous status yet (rendered as "new" in the email).
         received_level = status_notification_level(OrderStatus.RECEIVED)
         received_msg = f"Order received from {source_account}"
+
+        # Parallel-card intake normalization: VFS marks parallel-card line
+        # items with a trailing "-P99" on the description (the same code as
+        # the packType mark). Strip it from the STORED order_data so packing
+        # labels, return emails and QPMN payloads carry the plain product
+        # ref. Only trailing suffixes; base-card orders are untouched.
+        if order_type == OrderType.PARALLEL_CARD and isinstance(order_data, dict):
+            items = order_data.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("description"), str):
+                        item["description"] = strip_parallel_card_description_suffix(
+                            item["description"]
+                        )
 
         order = Order(
             order_id=order_id,

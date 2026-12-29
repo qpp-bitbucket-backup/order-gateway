@@ -8,19 +8,22 @@
 
 ## 1. sourceOrderId 的形態與識別
 
-VFS 提交的 `sourceOrderId` 共有三種形態：
+VFS 提交的 `sourceOrderId` 共有四種形態：
 
 | 形態 | 格式 | 範例 | 判定規則 |
 |------|------|------|----------|
-| **Base card（帶 shipment 尾碼）** | `<OMS 單號>_S<shipment>` | `UAT202612011126220001_S1000008` | 匹配 `^(.+)_S(\d+)$` 且**不**匹配 parallel-card 格式 |
-| **Parallel card** | `<base>[-_]<version>_S<shipment>` | `CN-TEST20260811-1_S1055552`、`IVAN-TEST-0004_1_S10098923` | `parse_parallel_card_id()`（[`app/services/order.py:205`](../app/services/order.py)）匹配 `^(.+)[-_](\d+)_S(.+)$` |
+| **Base card（帶 shipment 尾碼）** | `<OMS 單號>_S<shipment>` | `UAT202612011126220001_S1000008` | 匹配 `^(.+)_S(\d+)$` 且**不**匹配 parallel-card 格式，且無 packType 識別碼 |
+| **Parallel card（舊規則）** | `<base>[-_]<version>_S<shipment>` | `CN-TEST20260811-1_S1055552`、`IVAN-TEST-0004_1_S10098923` | `parse_parallel_card_id()`（[`app/services/order.py`](../app/services/order.py)）匹配 `^(.+)[-_](\d+)_S(.+)$` |
+| **Parallel card（新規則，2026-12 起）** | `<base>_S<shipment>`（與 base card 同形態，**中間不帶 `-{version}`**） | `CN-TEST20260811_S1055552` | id 無版本段 + `items[].components[].attributes.packType` 等於 `PARALLEL_CARD_PACK_TYPE`（默認 `P99`，環境變量）→ 存儲時構造 `{base}-{version}_S{shipment}`（version = 母單平行卡序號） |
 | **無尾碼** | 任意字串（無 `_S<數字>` 結尾） | `UAT202612011126220001` | 兩個正則都不匹配，直通不變 |
 
-兩個識別要點（[`app/api/orders.py:88-109`](../app/api/orders.py)）：
+識別要點（[`app/api/orders.py`](../app/api/orders.py)）：
 
-- **判定順序**：`_strip_vfs_shipment_suffix()` 先檢查 parallel-card 格式，**再**檢查 `_S` 尾碼 — parallel card 的 `_S` 尾碼是「承重」結構（version + shipping 段不可剝離），必須整體保留
+- **判定順序**：`_strip_vfs_shipment_suffix()` 先檢查 parallel-card 舊格式，**再**檢查 `_S` 尾碼 — parallel card 的 `_S` 尾碼是「承重」結構（version + shipping 段不可剝離），必須整體保留
 - **無歧義保證**：OMS 單號本身保證不含 `-<數字>` / `_<數字>` 結尾，因此 `_S<數字>` 尾碼不會與主單號的合法字元衝突
 - **Parallel-card 版本段**必須是純數字（`base-v1_S123` 不匹配 — `v1` 非數字）、shipping 段必須非空（`base-1_S` 不匹配）；版本分隔符 `-` 與 `_` 均接受（兩種在真實數據中都出現過）
+- **新舊規則共存**：帶版本段的舊格式提交仍走原邏輯（含版本鏈校驗）；新規則僅對「無版本段 + packType 識別碼」的提交生效。新規則構造的存儲 id 與舊格式**完全同形**，因此平行卡的所有下游規則（parent 查找、級聯取消、退款警示、OMS orderNo 尾碼）對兩種來源行為一致
+- **新規則的 version 序號**：母單平行卡的最大既有版本 + 1（含已取消/軟刪除的卡，序號單調不復用）；重試同一提交（同 base + 同 shipment）按 duplicate 400 拒絕，不會產生新序號
 
 ---
 
@@ -33,23 +36,30 @@ VFS 提交 orderData.sourceOrderId
 ① Release marker 路由（可選，stage 測試用）
     │  sourceOrderId 含配置標記 → 整單路由到模擬生產 client
     ▼
-② 尾碼剝離（正規化）
-    │  parallel card → 保留完整 id
+② 新規則平行卡判定（packType；id 無版本段時）
+    │  packType == PARALLEL_CARD_PACK_TYPE（P99）
+    │  → 剝 _S 得 base + shipment，查母卡（必須存在）、
+    │    冪等校驗（同 base+shipment 活躍卡 → 400 duplicate）、
+    │    分配 version 序號 → 存儲 id = {base}-{N}_S{shipment}
+    ▼
+③ 尾碼剝離（正規化；非平行卡）
+    │  parallel card（舊格式）→ 保留完整 id
     │  base card     → 剝掉 _S<shipment>，取主單號
     ▼
-③ 重複檢測（以正規化後的主單號為鍵）
+④ 重複檢測（以正規化後的 id 為鍵）
     │  命中活躍訂單 → 400 拒絕（code 208）
     ▼
-④ Parallel card 偵測（以「提交的完整 id」解析）
+⑤ Parallel card 偵測（舊格式：以「提交的完整 id」解析）
     │  base 部分命中同店活躍訂單 → type=PARALLEL_CARD，跳過 items/shipments 驗證
-    │  version ≥ 2 → 版本鏈校驗（前一版本必須存在且已取消）
+    │  version ≥ 2 → 版本鏈校驗（前一版本必須存在且已取消；新規則跳過 — 序號非重做語義）
     ▼
-⑤ 建單（create_order）
-    │  source_order_id = 正規化後的主單號（base）/ 完整 id（parallel）
+⑥ 建單（create_order）
+    │  source_order_id = 正規化後的主單號（base）/ 完整 id（舊格式 parallel）
+    │                     / 構造 id {base}-{N}_S{ship}（新規則 parallel）
     │  order_data.sourceOrderId = 原始提交 id（未動）
     │  version = 前任最大版本 + 1
     ▼
-⑥ 響應（SiteFlow 相容格式）
+⑦ 響應（SiteFlow 相容格式）
 ```
 
 ### 2.1 Release marker 路由（[`app/services/client.py:134`](../app/services/client.py)）
@@ -81,7 +91,9 @@ VFS 提交 orderData.sourceOrderId
 
 命中活躍行 → 提交被拒（400，驗證信息 `Source Order ID already exists`）。**因此「重提同號訂單」只有在前任已進入 CANCELLED/ERRORED 或被軟刪除時才會被接受。**
 
-### 2.4 Parallel card 偵測與版本鏈（[`app/api/orders.py:709-801`](../app/api/orders.py)）
+### 2.4 Parallel card 偵測與版本鏈（[`app/api/orders.py`](../app/api/orders.py)）
+
+**舊格式**（提交 id 帶版本段）：
 
 - 用**提交的完整 id** 經 `parse_parallel_card_id()` 解析出 `(base, version, shipping_no)`
 - `find_parallel_card_parent()`（[`app/services/order.py`](../app/services/order.py)）以 base 部分（可選 store 限定）查找 base card 訂單（**軟刪除行不可見；設計變更多版本家族中活躍行優先（新→舊），全家族已取消時回退最新取消行** — 狀態檢查/地址/barcode 繼承均指向**當前**母卡）：
@@ -90,6 +102,16 @@ VFS 提交 orderData.sourceOrderId
 - **版本鏈規則**（`version ≥ 2` 時）：前一版本（`{base}-{N-1}_S{shipping}` 或 `{base}_{N-1}_S{shipping}` 兩種分隔符都查）必須**存在**且**已 CANCELLED**：
   - 前一版本不存在 → 400（「永不會被取消的缺失前版本」）
   - 前一版本仍活躍 → 400（要求先取消，防止雙重生產）
+
+**新格式**（2026-12 規則；id 無版本段 + packType 識別碼，`resolve_packtype_parallel_card()` [`app/services/order.py`](../app/services/order.py)）：
+
+- 提交 id 必須帶 `_S<shipment>` 尾碼（否則 400 — 無法構造可解析的存儲 id）
+- 剝尾碼得 base，查找同 store 活躍 base card 訂單（活躍版本優先）→ 不存在則 400
+- **冪等**：該 base 下同 shipment 的**活躍**平行卡已存在（CANCELLED/ERRORED 除外 — 與舊規則「終態釋放 id」語義一致）→ 400 duplicate（code 208），重試不會產生新序號
+- **version 序號** = 該母單平行卡最大既有版本 + 1（計數含已取消/軟刪除 — 序號單調，構造 id 恆新；舊格式卡的版本同樣計入）
+- 存儲 id = `{base}-{version}_S{shipment}`，**跳過版本鏈校驗**（序號是平行卡計數而非「重做前一版」，前一版活躍是合法共存）
+- `parallel_card_detected` log 與所有下游（parent/級聯/退款警示/OMS orderNo 尾碼）以**存儲 id** 解析 — 與舊格式行為完全一致
+- **description 後綴剝離**（兩種規則的平行卡均適用）：VFS 在 `items[].description` 尾部附加平行卡標記（`"<pack ref>-P99"`，與 packType 同碼）— 入庫時移除尾部 `-{PARALLEL_CARD_PACK_TYPE}`，存儲的 description 保持純產品 ref，貼紙標籤、退貨郵件與 QPMN payload 均顯示乾淨單號。僅剝**尾部**後綴（ref 中間的 `-P99-` 是名稱一部分，不動）；基卡訂單的 description 原樣保留
 
 ### 2.5 建單（`create_order()`，[`app/services/order.py:500-580`](../app/services/order.py)）
 
@@ -128,11 +150,11 @@ VFS 提交的 sourceOrderId 帶有**店鋪前綴**：`{前綴}-{OMS 單號}`（�
 
 ## 4. 驗證端點（`POST /api/order/validate`）
 
-與提交端點共用同一套規則以**預測提交結果**（[`app/api/orders.py:392-400`](../app/api/orders.py)）：
+與提交端點共用同一套規則以**預測提交結果**（[`app/api/orders.py`](../app/api/orders.py)）：
 
-- 重複檢測用 `_strip_vfs_shipment_suffix()` 剝尾碼後的主單號（與 `submit_order` 完全同一條規則）
+- 重複檢測用 `_strip_vfs_shipment_suffix()` 剝尾碼後的主單號（與 `submit_order` 完全同一條規則）；packType 平行卡以**構造後的存儲 id** 為鍵
 - release marker 路由同樣生效（驗證也對 release 平台的 SKU / 重複命名空間進行）
-- parallel card 偵測同樣生效（命中 base card 時跳過 items/shipments 驗證）
+- parallel card 偵測同樣生效（兩種規則：舊格式命中 base card、或新規則 packType P99 判定成功 → 跳過 items/shipments 驗證；packType 判定失敗時報對應的 sourceOrderId 錯誤（無 `_S` 尾 / 母卡不存在 / 重複提交）且**不再**跑 SKU 校驗——平行卡提交的 SKU 錯誤只會誤導）
 
 ---
 
@@ -193,7 +215,7 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 | 首次提交（無前任） | 1 |
 | 設計變更重提（前任 CANCELLED/ERRORED 釋放 id） | 前任最大版本 + 1（自動推導） |
 | 內容更新重建（PUT /order/{order_id}） | 原版本 + 1（顯式傳入） |
-| Parallel card | version 同樣存在於 `Order.version`，但**業務版本嵌在 id 中**（`{base}-{N}_S{ship}`），受 §2.4 版本鏈校驗約束 |
+| Parallel card | `Order.version` **等於 id 中的版本段 N**（`{base}-{N}_S{ship}`）— 新規則為母單平行卡序號、舊規則為提交 id 自帶段；第 2 張起 QPMN 單號因此帶 `-v{N}` 尾碼（id 本身已唯一，尾碼僅加強）；舊格式受 §2.4 版本鏈校驗約束 |
 
 `version > 1` 時 QPMN 單號帶 `-v{N}` 尾碼 — QPMN 對 `externalOrderNumber` 的唯一性約束覆蓋**已取消訂單**，故重建/重提單必須換號。
 
@@ -212,8 +234,11 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 | 5 | 取消舊 shipment（id 不一致） | `...001_S0000001` | 命中 `...001` 活躍新單但 `order_data.sourceOrderId = ...001_S1000021` | 404 — 新 shipment 訂單不受觸碰 |
 | 6 | 重試已取消訂單的取消 | `...001_S0000001` | 命中已取消行（id 一致） | 409 Conflict |
 | 7 | 內容更新重建 | —（PUT by UUID） | `...001` 不變 | 原單取消、新單 version+1，`order_data.sourceOrderId` = 主單號 |
-| 8 | Parallel card 提交 | `CN-...-2_S1055552` | 完整 id 原樣 | 需 `CN-...-1_S1055552` 已存在且已取消，否則 400 |
+| 8 | Parallel card 提交（舊規則） | `CN-...-2_S1055552` | 完整 id 原樣 | 需 `CN-...-1_S1055552` 已存在且已取消，否則 400 |
 | 9 | 無尾碼 id 提交 | `...001` | `...001` | 直通（與 #1 落在同一存儲鍵上） |
+| 10 | Parallel card 提交（新規則，packType=P99） | `CN-..._S1055552`（無版本段） | `CN-...-{N}_S1055552`（N=母單平行卡序號） | 建單 type=PARALLEL_CARD；母卡須存在；狀態通知 orderNo 帶完整尾碼（與舊規則一致） |
+| 11 | 新規則重試（同 base+shipment） | `CN-..._S1055552` | — | 400 duplicate（code 208），不分配新序號 |
+| 12 | packType 非 P99 的 base 形態 id | `CN-..._S1055552` | `CN-...` | 當作 base card 處理（剝尾碼；與 #1 同規則） |
 
 ---
 
@@ -223,4 +248,4 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 2. **CANCELLED / ERRORED / 軟刪除釋放 `source_order_id`**：配合「先取消後重建」的設計變更語義；但 QPMN 側單號（`-vN`）仍保持跨取消唯一
 3. **取消查找 live 優先**：任何時候以 sourceOrderId 反查訂單，活躍行優先於已取消行；已取消行僅用於維持 409 歷史語義
 4. **一致性校驗防誤傷**：主單號命中後必須核對 `order_data.sourceOrderId`，確保取消請求指向的 shipment 與命中的訂單是同一個
-5. **Parallel card 自成體系**：完整 id 既是存儲鍵也是版本鏈載體；所有跨訂單繼承（地址、barcode、parent store_order_id）都通過 base 部分解析
+5. **Parallel card 自成體系**：完整 id（`{base}-{N}_S{ship}`）既是存儲鍵也是版本鏈載體；所有跨訂單繼承（地址、barcode、parent store_order_id）都通過 base 部分解析。**新規則（packType）提交的卡在入庫時即被構造成同一形態**，下游對兩種來源一視同仁；狀態通知（OMS orderNo）一律帶完整尾碼
