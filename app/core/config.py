@@ -190,6 +190,18 @@ class Settings(BaseSettings):
     # {ADMIN_BASE_URL}/admin/orders/show/{order_id}; empty disables the button.
     ADMIN_BASE_URL: str = ""
 
+    # New VFS parallel-card identification code (2026-12 rule change): VFS
+    # now submits parallel cards with a sourceOrderId identical to the base
+    # card's ("<OMS no>_S<shipment>", no "{sep}{version}" segment), so the
+    # gateway detects them via items[].components[].attributes.packType —
+    # any component whose packType equals this code marks the order as a
+    # parallel card. The stored source_order_id is then constructed as
+    # "{base}-{version}_S{shipping}" (version = sequential count of the
+    # base's parallel cards), keeping every downstream rule (parent lookup,
+    # cascade cancel, refund alerts, OMS orderNo tails) on the legacy id
+    # format. Empty disables packType detection.
+    PARALLEL_CARD_PACK_TYPE: str = "P99"
+
     # Alibaba Cloud OSS Configuration
     OSS_ACCESS_KEY_ID: str = "your-oss-access-key-id"
     OSS_ACCESS_KEY_SECRET: str = "your-oss-access-key-secret"
