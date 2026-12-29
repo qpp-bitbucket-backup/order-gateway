@@ -674,6 +674,14 @@ def webhook_client_session_fixture():
         session.commit()
 
         app.dependency_overrides[get_session] = lambda: session
+        # The webhook handler imports its own reference to the email
+        # enqueue helper (app.api.webhooks.enqueue_status_change_email,
+        # L701's transition notification) — patching only the
+        # app.services.order copy leaves that route un-mocked, and the
+        # real dispatch then tries to reach the broker (Connection refused
+        # in CI where no RabbitMQ service runs). Patching the task object
+        # itself is the safety net: every lazy import resolves through
+        # app.tasks.notifications.
         with patch("app.main.create_db_and_tables", lambda: None), \
              patch.object(order_service, "query_qpmn_order", return_value={"success": False}), \
              patch("app.api.webhooks.notify_oms") as mock_oms, \
@@ -682,11 +690,14 @@ def webhook_client_session_fixture():
              patch("app.services.order.notify_vfs") as mock_vfs_internal, \
              patch("app.services.order.enqueue_status_change_email"), \
              patch("app.services.order.enqueue_return_rework_category_email"), \
+             patch("app.api.webhooks.enqueue_status_change_email"), \
+             patch("app.tasks.notifications.notify_order_status_email") as mock_email_task, \
              TestClient(app) as client:
             mock_oms.delay = MagicMock()
             mock_vfs.delay = MagicMock()
             mock_oms_internal.delay = MagicMock()
             mock_vfs_internal.delay = MagicMock()
+            mock_email_task.delay = MagicMock()
             yield client, session
         app.dependency_overrides.clear()
 
