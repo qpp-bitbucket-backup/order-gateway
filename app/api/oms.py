@@ -401,8 +401,15 @@ def oms_return_order(
     Requesting a return on an order already ``returning`` /
     ``returncompleted`` is idempotent (200, no side effects).
 
+    **Partial returns are temporarily blocked** (2026-12): a request with
+    ``isFullReturn=false`` is rejected with 422 before any lookup or QPMN
+    call — only full returns (``isFullReturn=true``, the default) are
+    accepted for now.
+
     | HTTP Code | Error Name         | Scenario                                         |
     |-----------|--------------------|--------------------------------------------------|
+    | 422       | UnprocessableEntity| Partial return (isFullReturn=false) — temporarily|
+    |           |                    | not supported                                    |
     | 404       | NotFound           | No active order with the sourceOrderId,          |
     |           |                    | or the QPMN return API call failed               |
     | 409       | Conflict           | Ambiguous sourceOrderId / order not shipped      |
@@ -418,6 +425,18 @@ def oms_return_order(
         payload={"sourceOrderId": source_order_id, "request": body},
     )
     try:
+        # Temporary block (2026-12): partial returns are not supported yet.
+        # Only full returns (isFullReturn=true, the default) are accepted;
+        # anything else is rejected before any lookup or QPMN call.
+        if not request.isFullReturn:
+            raise _siteflow_error(
+                "Partial returns are temporarily not supported: 'isFullReturn' "
+                "must be true. Resubmit as a full return, or contact the "
+                "operations team for partial-return handling.",
+                "UnprocessableEntity",
+                422,
+            )
+
         orders = _find_active_orders_by_source_order_id(session, source_order_id)
 
         if not orders:

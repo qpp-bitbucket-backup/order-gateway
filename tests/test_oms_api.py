@@ -402,16 +402,17 @@ class TestOMSReturnOrder:
         resp = client.post("/api/oms/order/PART-2/return", json=body)
         assert resp.status_code == 422
 
-    def test_partial_return_with_items_passes_through(self, client_session):
+    def test_partial_return_with_items_is_blocked_422(self, client_session):
+        """Temporary block (2026-12): a well-formed partial return passes
+        schema validation but is rejected by the endpoint guard with 422
+        before any lookup or return_order call — only full returns
+        (isFullReturn=true, the default) are accepted for now."""
         client, session = client_session
         _add_order(session, order_id="ord-pr", source_order_id="PART-3",
                    status=OrderStatus.SHIPPED)
-        captured = {}
 
-        def _fake_return(session_arg, order, return_payload):
-            captured["payload"] = return_payload
-            order.status = OrderStatus.RETURNING
-            return order
+        def _fail(*a, **kw):
+            raise AssertionError("return_order called for a partial return")
 
         body = {
             **RETURN_BODY,
@@ -421,15 +422,22 @@ class TestOMSReturnOrder:
                 {"sku": "PC-456", "quantity": 1},
             ],
         }
-        with patch.object(oms_api.order_service, "return_order", side_effect=_fake_return):
+        with patch.object(oms_api.order_service, "return_order", side_effect=_fail):
             resp = client.post("/api/oms/order/PART-3/return", json=body)
 
-        assert resp.status_code == 200
-        assert captured["payload"]["isFullReturn"] is False
-        assert captured["payload"]["items"] == [
-            {"sku": "PC-123", "quantity": 2},
-            {"sku": "PC-456", "quantity": 1},
-        ]
+        assert resp.status_code == 422
+        body_json = resp.json()
+        assert body_json["success"] is False
+        error = body_json["error"]
+        assert error["code"] == 422
+        assert "temporarily not supported" in error["message"]
+        assert "isFullReturn" in error["message"]
+        # the order was never touched
+        session.expire_all()
+        order = session.exec(
+            select(Order).where(Order.order_id == "ord-pr")
+        ).first()
+        assert order.status == OrderStatus.SHIPPED
 
 
 # ---------------------------------------------------------------------------

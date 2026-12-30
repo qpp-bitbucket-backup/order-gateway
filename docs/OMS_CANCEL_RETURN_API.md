@@ -193,6 +193,8 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 
 **部分退貨示例**（`isFullReturn=false`，可多項）：
 
+> ⚠️ **部分退貨暫時屏蔽**（2026-12 起）：`isFullReturn=false` 的退貨請求一律返回 **422**（"Partial returns are temporarily not supported: 'isFullReturn' must be true."），在任何查單或 QPMN 呼叫之前攔截。目前僅接受全單退貨（`isFullReturn=true`，默認值）。以下部分退貨契約為未來恢復時的規格，服務層映射邏輯保留在代碼中未刪除。
+
 ```json
 {
   "reason": "customer changed mind on part of the order",
@@ -255,7 +257,7 @@ OMS 的取消請求可能先於 VFS 的建單請求到達（顧客在 OMS 下單
 | --- | --- | --- |
 | 404 | NotFound | 找不到 active 訂單，或 QPMN return API 調用失敗 |
 | 409 | Conflict | sourceOrderId 歧義 / 訂單非 shipped 狀態 |
-| 422 | Unprocessable Entity | 請求體校驗失敗（如 `reason` 缺失、`isFullReturn=false` 未提供 `items`）|
+| 422 | Unprocessable Entity | 請求體校驗失敗（如 `reason` 缺失、`isFullReturn=false` 未提供 `items`）；**部分退貨暫時屏蔽：`isFullReturn=false` 一律 422** |
 | 500 | InternalServerError | 內部異常 |
 
 ---

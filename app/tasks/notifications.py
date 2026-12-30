@@ -390,6 +390,29 @@ def notify_vfs(
                 logger.info("[Celery] VFS notify skipped for rework order %s", order_id)
                 return True
 
+            # The VFS postback carries ONLY the shipped status (business
+            # rule): VFS tracks delivery on its side, keyed on the creation
+            # response's _id — intermediate production statuses and
+            # cancellations are not its concern. Same guard pattern as the
+            # rework rule above: the outbound log is left as a SKIPPED
+            # audit trail, and the SKIPPED marker keeps the cancel
+            # redelivery logic from ever resurrecting it.
+            if event_status != OrderStatus.SHIPPED.value:
+                log.process_status = WebhookProcessStatus.SKIPPED
+                log.details = (
+                    f"VFS postback only carries 'shipped' "
+                    f"(got '{event_status}')"
+                )
+                log.updated_at = datetime.now(timezone.utc)
+                session.add(log)
+                session.commit()
+                logger.info(
+                    "[Celery] VFS notify skipped for order %s: only 'shipped' "
+                    "is postbacked (got '%s')",
+                    order_id, event_status,
+                )
+                return True
+
             # One delivery per (order, channel, event) — later duplicates
             # are skipped (see _skip_duplicate_outbound).
             if _skip_duplicate_outbound(session, log, "VFS"):
