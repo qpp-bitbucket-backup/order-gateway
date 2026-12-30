@@ -77,7 +77,15 @@ def test_exact_match_cancels(client_session):
     with patch.object(orders_api.order_service, "cancel_order", side_effect=_fake_cancel) as mock:
         resp = _cancel(client)
     assert resp.status_code == 200
-    assert resp.json()["success"] is True
+    # SiteFlow-style cancel body (same shape as cancel-by-order-id):
+    # destination.id = order_id, orderData echoes the original submitted id.
+    body = resp.json()
+    assert body["destination"]["id"] == order.order_id
+    assert body["destination"]["name"] == "uat-test"
+    assert body["orderData"] == {
+        "sourceOrderId": FULL_ID,
+        "status": "cancelled",
+    }
     assert mock.call_args.args[1].order_id == order.order_id
 
 

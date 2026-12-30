@@ -27,7 +27,7 @@ from app.schemas.order import (
     OrderSummary,
     OrderStatusResponse,
     OrderStatusShipment,
-    CancelledOrderResponse,
+    VfsOrderCancelByIdResponse,
     FullOrder,
     OrderUpdateRequest,
     OrderUpdateResponse,
@@ -1660,7 +1660,7 @@ def _siteflow_error(message: str, name: str, code: int) -> HTTPException:
     return HTTPException(status_code=code, detail=error_resp.model_dump())
 
 
-@router.put("/order/{source_account}/{source_order_id}/cancel", response_model=CancelledOrderResponse)
+@router.put("/order/{source_account}/{source_order_id}/cancel", response_model=VfsOrderCancelByIdResponse)
 def cancel_order(
     source_account: str,
     source_order_id: str,
@@ -1672,6 +1672,16 @@ def cancel_order(
 
     Attempts to cancel an order that hasn't been completed or shipped.
     Only allows cancellation of orders belonging to the authenticated client's store.
+
+    Success responds with the same SiteFlow-style cancel body as
+    ``PUT /api/order/{order_id}/cancel`` (destination + orderData objects):
+
+    ```json
+    {
+        "destination": {"name": "qp", "id": "<order_id>"},
+        "orderData": {"sourceOrderId": "UK-1273003-S_S1222704", "status": "cancelled"}
+    }
+    ```
 
     **sourceOrderId resolution** (see ``_find_order_for_vfs_cancel``): the id
     is matched exactly first (legacy rows store the full
@@ -1744,11 +1754,7 @@ def cancel_order(
                     order.order_id, e,
                 )
 
-        resp = CancelledOrderResponse(
-            success=True,
-            message="Order cancelled successfully",
-            order_id=order.order_id,
-        )
+        resp = _vfs_cancel_success_response(order)
         _log_response("PUT /order/cancel", resp.model_dump())
         return resp
 
@@ -1761,6 +1767,134 @@ def cancel_order(
             "InternalServerError",
             500,
         )
+
+
+def _vfs_cancel_success_response(order: Order) -> VfsOrderCancelByIdResponse:
+    """The SiteFlow-style cancel success body shared by BOTH VFS cancel
+    endpoints (by order id and by source account + source order id):
+    destination.id = the internal order_id, orderData.sourceOrderId echoes
+    VFS's ORIGINAL submitted id (order_data.sourceOrderId, with its
+    ``_S<shipment>`` tail), orderData.status = the resulting status."""
+    destination_name = (
+        (order.destination or {}).get("name") or order.source_account
+    )
+    source_order_id = (
+        (order.order_data or {}).get("sourceOrderId") or order.source_order_id
+    )
+    return VfsOrderCancelByIdResponse(
+        destination={"name": destination_name, "id": order.order_id},
+        orderData={"sourceOrderId": source_order_id, "status": "cancelled"},
+    )
+
+
+def _cancel_by_id_error(status_code: int, code: int, message: str) -> JSONResponse:
+    """Build the PUT /api/order/{order_id}/cancel error response — the
+    ofError envelope (same shape as the order-creation errors), with the
+    VFS cancel-specific code 215 for a status that no longer allows
+    cancellation."""
+    error_resp = OrderCreationErrorResponse(
+        error={
+            "ofError": True,
+            "statusCode": status_code,
+            "code": code,
+            "message": message,
+        }
+    )
+    _log_response("PUT /order/cancel-by-id", error_resp.model_dump())
+    return JSONResponse(status_code=status_code, content=error_resp.model_dump())
+
+
+@router.put("/order/{order_id}/cancel", response_model=VfsOrderCancelByIdResponse)
+def cancel_order_by_id(
+    order_id: str,
+    session: Session = Depends(get_session),
+    store_id: Optional[str] = Depends(get_client_store_id),
+):
+    """
+    Cancel Order by ID (VFS) - cancels an existing order using the gateway's
+    internal order id (the ``_id`` returned by POST /order).
+
+    Success responds with the SiteFlow-style cancel body — the creation
+    response's destination/orderData objects with the cancellation outcome:
+
+    ```json
+    {
+        "destination": {"name": "qp", "id": "<order_id>"},
+        "orderData": {"sourceOrderId": "UK-1273003-S_S1222704", "status": "cancelled"}
+    }
+    ```
+
+    ``destination.id`` is the internal order_id; ``orderData.sourceOrderId``
+    echoes VFS's ORIGINAL submitted id (with its ``_S<shipment>`` tail);
+    ``orderData.status`` is the resulting status.
+
+    Failures use the ofError envelope (same shape as the order-creation
+    errors), code 215 for a status that no longer allows cancellation:
+
+    ```json
+    {"success": false, "error": {"ofError": true, "statusCode": 400,
+     "code": 215, "message": "Order already cancelled or shipped"}}
+    ```
+
+    | HTTP Code | code | Scenario                                              |
+    |-----------|------|-------------------------------------------------------|
+    | 400       | 215  | Order already cancelled or shipped (non-cancellable)  |
+    | 404       | 404  | Order not found or access denied (store scope)        |
+    | 502       | 502  | QPMN cancel API call failed                           |
+    | 500       | 500  | Unexpected internal error                              |
+
+    Cancellation behaviour mirrors the source-account endpoint: QPMN
+    order-cancel/shipment-cancel per status, VFS-only notifications
+    (initiated_by="vfs"), and a confirmed BASE-card cancel cascades to its
+    active parallel cards.
+    """
+    _log_request("PUT /order/cancel-by-id", {"order_id": order_id})
+    try:
+        order = order_service.get_order_by_id(session, order_id, store_id=store_id)
+        if not order:
+            return _cancel_by_id_error(
+                404, 404,
+                f"Order with id '{order_id}' not found"
+                + (" or access denied" if store_id else ""),
+            )
+
+        # Timeline entry identifying the cancellation initiator (same entry
+        # as the source-account cancel endpoint).
+        order_service.append_log(
+            order, "vfs_cancel_requested",
+            "VFS requested cancellation by order id",
+        )
+
+        try:
+            order = order_service.cancel_order(session, order, initiated_by="vfs")
+        except OrderNotCancellableError:
+            return _cancel_by_id_error(
+                400, 215, "Order already cancelled or shipped",
+            )
+        except QPMNCancelError as qpmn_err:
+            return _cancel_by_id_error(502, 502, str(qpmn_err))
+
+        # A confirmed BASE-card cancel cascades to its active parallel
+        # cards (non-blocking; return_rework email only).
+        if order.type == OrderType.BASE_CARD:
+            try:
+                order_service.cancel_parallel_cards_of_base(session, order, trigger="cancel")
+            except Exception as e:
+                logger.error(
+                    "[Orders] Parallel card cancel failed after base card "
+                    "cancel %s: %s",
+                    order.order_id, e,
+                )
+
+        resp = _vfs_cancel_success_response(order)
+        _log_response("PUT /order/cancel-by-id", resp.model_dump())
+        return resp
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        session.rollback()
+        return _cancel_by_id_error(500, 500, f"Order cancellation failed: {str(e)}")
 
 
 # ---------------------------------------------------------------------------

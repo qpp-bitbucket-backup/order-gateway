@@ -169,18 +169,22 @@ class TestOMSDedup:
 
 
 class TestVFSDedup:
+    # The VFS channel only ever delivers 'shipped' (the notify_vfs task
+    # guards every other status away), so the VFS dedup tests key on the
+    # shipped event.
+
     def test_duplicate_event_skipped(self, dedup_env):
         session, calls = dedup_env
         _outbound_log(
-            session, source="VFS", event_status="order_item_produced",
+            session, source="VFS", event_status="package_shipped",
             process_status=WebhookProcessStatus.PROCESSED,
         )
         new_log = _outbound_log(
-            session, source="VFS", event_status="order_item_produced",
+            session, source="VFS", event_status="package_shipped",
             process_status=WebhookProcessStatus.RECEIVED,
         )
 
-        assert notify_vfs(new_log.id, ORDER_ID, "printed") is True
+        assert notify_vfs(new_log.id, ORDER_ID, "shipped") is True
         assert calls["vfs"] == 0
         session.refresh(new_log)
         assert new_log.process_status == WebhookProcessStatus.SKIPPED
@@ -190,13 +194,44 @@ class TestVFSDedup:
         # suppresses the VFS one for the same event.
         session, calls = dedup_env
         _outbound_log(
-            session, source="OMS", event_status="order_item_produced",
+            session, source="OMS", event_status="package_shipped",
             process_status=WebhookProcessStatus.PROCESSED,
         )
+        new_log = _outbound_log(
+            session, source="VFS", event_status="package_shipped",
+            process_status=WebhookProcessStatus.RECEIVED,
+        )
+
+        assert notify_vfs(new_log.id, ORDER_ID, "shipped") is True
+        assert calls["vfs"] == 1
+
+    def test_non_shipped_status_skipped_before_dedup(self, dedup_env):
+        # Business rule: the VFS postback only carries 'shipped'. Any other
+        # status stops at the task guard (SKIPPED audit trail), never
+        # reaching the dedup query or the transport.
+        session, calls = dedup_env
         new_log = _outbound_log(
             session, source="VFS", event_status="order_item_produced",
             process_status=WebhookProcessStatus.RECEIVED,
         )
 
         assert notify_vfs(new_log.id, ORDER_ID, "printed") is True
-        assert calls["vfs"] == 1
+        assert calls["vfs"] == 0
+        session.refresh(new_log)
+        assert new_log.process_status == WebhookProcessStatus.SKIPPED
+        assert "only carries 'shipped'" in (new_log.details or "")
+        assert "printed" in (new_log.details or "")
+
+    def test_non_shipped_status_skipped_even_for_rework(self, dedup_env):
+        # The shipped-only guard sits BEFORE the rework guard's sibling
+        # position — either guard alone suppresses the send.
+        session, calls = dedup_env
+        new_log = _outbound_log(
+            session, source="VFS", event_status="order_cancelled",
+            process_status=WebhookProcessStatus.RECEIVED,
+        )
+
+        assert notify_vfs(new_log.id, ORDER_ID, "cancelled") is True
+        assert calls["vfs"] == 0
+        session.refresh(new_log)
+        assert new_log.process_status == WebhookProcessStatus.SKIPPED

@@ -1054,7 +1054,11 @@ class TestVFSCancelOrderCascadesToParallelCards:
             resp = client.put("/api/order/acct/VFS-CASC-1/cancel")
 
         assert resp.status_code == 200
-        assert resp.json()["success"] is True
+        # SiteFlow-style cancel body (VfsOrderCancelByIdResponse): the
+        # destination/orderData objects, no top-level success field.
+        body = resp.json()
+        assert body["destination"]["id"] == "base-vc"
+        assert body["orderData"] == {"sourceOrderId": "VFS-CASC-1", "status": "cancelled"}
         session.expire_all()
         base = session.exec(select(Order).where(Order.order_id == "base-vc")).first()
         parallel = session.exec(select(Order).where(Order.order_id == "pc-vc")).first()
