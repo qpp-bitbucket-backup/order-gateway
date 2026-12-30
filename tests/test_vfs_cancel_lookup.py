@@ -103,14 +103,16 @@ def test_main_part_match_with_consistent_data_cancels(client_session):
 
 def test_main_part_match_with_inconsistent_data_is_not_found(client_session):
     # The live order belongs to another shipment (design change created a
-    # new shipment order) — the cancel must not touch it.
+    # new shipment order) — the cancel must not touch it. ofError envelope
+    # (same shape as cancel-by-order-id).
     client, session = client_session
     _add_order(session, source_order_id=MAIN_ID, status=OrderStatus.PROCESSING,
                data_source_order_id=OTHER_SHIPMENT_ID)
     with patch.object(orders_api.order_service, "cancel_order", side_effect=_fake_cancel) as mock:
         resp = _cancel(client)
     assert resp.status_code == 404
-    assert resp.json()["error"]["name"] == "NotFound"
+    assert resp.json()["error"]["code"] == 404
+    assert resp.json()["error"]["ofError"] is True
     mock.assert_not_called()
 
 
@@ -119,13 +121,15 @@ def test_no_match_at_all_is_not_found(client_session):
     with patch.object(orders_api.order_service, "cancel_order", side_effect=_fake_cancel) as mock:
         resp = _cancel(client)
     assert resp.status_code == 404
-    assert resp.json()["error"]["name"] == "NotFound"
+    assert resp.json()["error"]["code"] == 404
+    assert resp.json()["error"]["ofError"] is True
     mock.assert_not_called()
 
 
-def test_main_part_already_cancelled_consistent_keeps_409(client_session):
-    # Retry of a cancel whose (consistent) order is already cancelled keeps
-    # the historical 409 "status does not allow cancellation".
+def test_main_part_already_cancelled_consistent_returns_215(client_session):
+    # Retry of a cancel whose (consistent) order is already cancelled now
+    # returns the unified ofError envelope with code 215 — same response as
+    # PUT /api/order/{order_id}/cancel (previously a 409 SiteFlow Conflict).
     client, session = client_session
     _add_order(session, source_order_id=MAIN_ID, status=OrderStatus.CANCELLED,
                data_source_order_id=FULL_ID)
@@ -136,8 +140,13 @@ def test_main_part_already_cancelled_consistent_keeps_409(client_session):
         ),
     ):
         resp = _cancel(client)
-    assert resp.status_code == 409
-    assert resp.json()["error"]["name"] == "Conflict"
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["success"] is False
+    assert body["error"]["ofError"] is True
+    assert body["error"]["statusCode"] == 400
+    assert body["error"]["code"] == 215
+    assert body["error"]["message"] == "Order already cancelled or shipped"
 
 
 def test_printready_order_cancel_succeeds_via_shipment_cancel(client_session):
@@ -167,5 +176,6 @@ def test_live_other_shipment_shields_cancelled_predecessor(client_session):
     with patch.object(orders_api.order_service, "cancel_order", side_effect=_fake_cancel) as mock:
         resp = _cancel(client)
     assert resp.status_code == 404
-    assert resp.json()["error"]["name"] == "NotFound"
+    assert resp.json()["error"]["code"] == 404
+    assert resp.json()["error"]["ofError"] is True
     mock.assert_not_called()

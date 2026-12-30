@@ -1690,15 +1690,21 @@ def cancel_order(
     id in ``order_data.sourceOrderId`` — a mismatch (different shipment,
     e.g. after a design change) is reported as not found.
 
-    Error responses follow the HP SiteFlow API format:
-    ``{"success": false, "error": {"message": "...", "name": "...", "code": 404}}``
+    Error responses use the SAME ofError envelope as
+    ``PUT /api/order/{order_id}/cancel`` (same shape as the order-creation
+    errors), code 215 for a status that no longer allows cancellation:
 
-    | HTTP Code | Error Name        | Scenario                                      |
-    |-----------|-------------------|-----------------------------------------------|
-    | 404       | NotFound          | Order not found or access denied              |
-    | 409       | Conflict          | Order status does not allow cancellation      |
-    | 502       | BadGateway        | QPMN cancel API call failed                   |
-    | 500       | InternalServerError| Unexpected internal error                    |
+    ```json
+    {"success": false, "error": {"ofError": true, "statusCode": 400,
+     "code": 215, "message": "Order already cancelled or shipped"}}
+    ```
+
+    | HTTP Code | code | Scenario                                       |
+    |-----------|------|-------------------------------------------------|
+    | 400       | 215  | Order already cancelled or shipped              |
+    | 404       | 404  | Order not found or access denied                |
+    | 502       | 502  | QPMN cancel API call failed                     |
+    | 500       | 500  | Unexpected internal error                       |
     """
     _log_request("PUT /order/cancel", {"source_account": source_account, "source_order_id": source_order_id})
     try:
@@ -1709,11 +1715,12 @@ def cancel_order(
         order = _find_order_for_vfs_cancel(session, source_account, source_order_id, store_id)
 
         if not order:
-            detail = (
+            return _vfs_cancel_error(
+                404, 404,
                 f"Order with sourceOrderId '{source_order_id}' not found"
-                + (" or access denied" if store_id else "")
+                + (" or access denied" if store_id else ""),
+                endpoint="PUT /order/cancel",
             )
-            raise _siteflow_error(detail, "NotFound", 404)
 
         # Timeline entry identifying the cancellation initiator — mirrors the
         # OMS cancel endpoint's "oms_cancel_requested" entry, so a VFS-originated
@@ -1728,16 +1735,14 @@ def cancel_order(
         try:
             order = order_service.cancel_order(session, order, initiated_by="vfs")
         except OrderNotCancellableError:
-            raise _siteflow_error(
-                f"Cannot cancel order with status '{order.status.value}'.",
-                "Conflict",
-                409,
+            return _vfs_cancel_error(
+                400, 215, "Order already cancelled or shipped",
+                endpoint="PUT /order/cancel",
             )
         except QPMNCancelError as qpmn_err:
-            raise _siteflow_error(
-                str(qpmn_err),
-                "BadGateway",
-                502,
+            return _vfs_cancel_error(
+                502, 502, str(qpmn_err),
+                endpoint="PUT /order/cancel",
             )
 
         # Once QPMN confirms the BASE card's cancellation, cascade to its
@@ -1762,10 +1767,9 @@ def cancel_order(
         raise
     except Exception as e:
         session.rollback()
-        raise _siteflow_error(
-            f"Order cancellation failed: {str(e)}",
-            "InternalServerError",
-            500,
+        return _vfs_cancel_error(
+            500, 500, f"Order cancellation failed: {str(e)}",
+            endpoint="PUT /order/cancel",
         )
 
 
@@ -1787,10 +1791,12 @@ def _vfs_cancel_success_response(order: Order) -> VfsOrderCancelByIdResponse:
     )
 
 
-def _cancel_by_id_error(status_code: int, code: int, message: str) -> JSONResponse:
-    """Build the PUT /api/order/{order_id}/cancel error response — the
-    ofError envelope (same shape as the order-creation errors), with the
-    VFS cancel-specific code 215 for a status that no longer allows
+def _vfs_cancel_error(
+    status_code: int, code: int, message: str, endpoint: str = "PUT /order/cancel-by-id"
+) -> JSONResponse:
+    """Build the VFS cancel error response (BOTH endpoints) — the ofError
+    envelope (same shape as the order-creation errors), with the VFS
+    cancel-specific code 215 for a status that no longer allows
     cancellation."""
     error_resp = OrderCreationErrorResponse(
         error={
@@ -1800,7 +1806,7 @@ def _cancel_by_id_error(status_code: int, code: int, message: str) -> JSONRespon
             "message": message,
         }
     )
-    _log_response("PUT /order/cancel-by-id", error_resp.model_dump())
+    _log_response(endpoint, error_resp.model_dump())
     return JSONResponse(status_code=status_code, content=error_resp.model_dump())
 
 
@@ -1852,7 +1858,7 @@ def cancel_order_by_id(
     try:
         order = order_service.get_order_by_id(session, order_id, store_id=store_id)
         if not order:
-            return _cancel_by_id_error(
+            return _vfs_cancel_error(
                 404, 404,
                 f"Order with id '{order_id}' not found"
                 + (" or access denied" if store_id else ""),
@@ -1868,11 +1874,11 @@ def cancel_order_by_id(
         try:
             order = order_service.cancel_order(session, order, initiated_by="vfs")
         except OrderNotCancellableError:
-            return _cancel_by_id_error(
+            return _vfs_cancel_error(
                 400, 215, "Order already cancelled or shipped",
             )
         except QPMNCancelError as qpmn_err:
-            return _cancel_by_id_error(502, 502, str(qpmn_err))
+            return _vfs_cancel_error(502, 502, str(qpmn_err))
 
         # A confirmed BASE-card cancel cascades to its active parallel
         # cards (non-blocking; return_rework email only).
@@ -1894,7 +1900,7 @@ def cancel_order_by_id(
         raise
     except Exception as e:
         session.rollback()
-        return _cancel_by_id_error(500, 500, f"Order cancellation failed: {str(e)}")
+        return _vfs_cancel_error(500, 500, f"Order cancellation failed: {str(e)}")
 
 
 # ---------------------------------------------------------------------------
