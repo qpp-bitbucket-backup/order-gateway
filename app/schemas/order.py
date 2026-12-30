@@ -441,11 +441,17 @@ class OrderDetailsResponse(BaseModel):
     order: Optional[FullOrder] = Field(None, description="Complete order details")
 
 
-class CancelledOrderResponse(BaseModel):
-    """Schema for cancelled order response."""
-    success: bool = Field(True, description="Cancellation success status")
-    message: str = Field("Order cancelled successfully", description="Cancellation message")
-    order_id: Optional[str] = Field(None, description="Cancelled order ID")
+class VfsOrderCancelByIdResponse(BaseModel):
+    """Response for PUT /api/order/{order_id}/cancel (VFS, by internal id).
+
+    Mirrors the SiteFlow cancel-response shape: the destination/orderData
+    objects of the creation response, with the order's cancellation
+    outcome — ``destination.id`` is the gateway order_id from the creation
+    response's ``_id``; ``orderData.sourceOrderId`` echoes VFS's original
+    submitted id; ``orderData.status`` is the resulting status
+    ("cancelled")."""
+    destination: Dict[str, Any] = Field(..., description="{'name': destination name, 'id': internal order_id}")
+    orderData: Dict[str, Any] = Field(..., description="{'sourceOrderId': VFS's original submitted id, 'status': 'cancelled'}")
 
 
 class SiteFlowErrorDetail(BaseModel):

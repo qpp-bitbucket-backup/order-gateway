@@ -280,17 +280,18 @@ QPMN POST /api/webhook/qpmn/order-status
 |----------|:--------:|:--------:|--------------|------|
 | `RECEIVED` | — | — | 建立（info） | API 同步階段 |
 | `PENDING` | — | — | 靜音 | 內部狀態 |
-| `VALIDATED` | dataready | dataready | info | **網關自行通知**（QPMN 不發此事件） |
+| `VALIDATED` | dataready | — | info | **網關自行通知**（QPMN 不發此事件） |
 | `COOLING_OFF` | — | — | info（附時長） | 內部狀態，對外仍 dataready |
 | `PROCESSING` | — | — | 靜音 | 內部狀態 |
-| `PRINTREADY` | printready | printready | info | webhook 驅動 |
-| `PRINTED`（首組件） | printed | printed | info | webhook 驅動 |
-| `PRINTED`（後續組件） | printed | printed | —（狀態未變） | TI-65 單組件通知 |
+| `PRINTREADY` | printready | — | info | webhook 驅動 |
+| `PRINTED`（首組件） | printed | — | info | webhook 驅動 |
+| `PRINTED`（後續組件） | printed | — | —（狀態未變） | TI-65 單組件通知 |
 | `PRODUCED` | produced | — | info | 聚合狀態，僅通知 OMS |
-| `SHIPPED` | shipped | shipped（含物流資訊） | info | package_shipped 驅動 |
+| `SHIPPED` | shipped | shipped（含物流資訊） | info | package_shipped 驅動；**唯一推送到 VFS postback 的狀態** |
 | `RETURNING` | returning | — | warning | 退貨由 OMS 發起，VFS 不參與退貨流程（一律不推送） |
 | `RETURN_COMPLETED` | returncompleted | — | info | 同上；QPMN 退貨完成事件驅動 |
-| `CANCELLED` | cancelled* | cancelled* | warning | *OMS 僅在 OMS 發起取消或 webhook 入口（CONTENT_CANCEL_NOTIFY）時收到；VFS 發起的取消不推 OMS。VFS postback 在 VFS/webhook 發起或 OMS_CANCEL_NOTIFY_VFS 時發送 |
+| `CANCELLED` | cancelled* | — | warning | *OMS 僅在 OMS 發起取消或 webhook 入口（CONTENT_CANCEL_NOTIFY）時收到；VFS 發起的取消不推 OMS。VFS postback 不再攜帶取消（僅 shipped） |
+| `REFUNDED` | — | — | warning | 平台/OMS 側發起的內部管理操作，不通知 OMS/VFS |
 | `FAILED` / `ERRORED` | —（FAILED）/ error（ERRORED，事件驅動） | — | error | FAILED 為內部處理失敗，無 QPMN 事件 |
 
 ### 4.2 notify_oms / notify_vfs 任務（隊列 order_notifying）
@@ -298,8 +299,10 @@ QPMN POST /api/webhook/qpmn/order-status
 - **OMS**：HUB4 加密運輸（API-002 `POST /api/order/status`），payload 含
   `orderNo`（內部 order_id）、狀態、shipments。
 - **VFS**：SiteFlow 風格 postback，URL 取自訂單 `order_data.postbackAddress`
-  （未設置則跳過），payload `{"orderId": source_order_id, "status": ...}`；
-  SHIPPED 事件另附物流明細。
+  （未設置則跳過）。**僅處理 `shipped` 狀態**——其他狀態（含取消）在任務層
+  單點攔截（guard），出站日誌標記 `skipped` 留審計（與 rework 攔截同模式，
+  SKIPPED 標記同時防止取消重投邏輯復活該通道）。SHIPPED postback 不攜帶物流
+  明細（trackingNumber/trackingUrl 恆空、不傳 carrier）。
 - 重試策略：5xx/網路錯誤指數退避重試（5 次，基礎 300s，上限 3600s）；
   4xx/業務錯誤標記 failed 不重試。每次嘗試的狀態記錄在 `webhook_logs.process_status`。
 - 郵件通知按級別路由到 client 的 `notification_config`

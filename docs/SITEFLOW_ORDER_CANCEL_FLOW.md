@@ -78,8 +78,9 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 │    狀態變更郵件       │
 ├──────────────────────┤
 │ ⑦ 返回成功響應        │
-│    {"success": true,  │
-│     "order_id": ...}  │
+│    SiteFlow 取消格式  │
+│    (destination +     │
+│     orderData)        │
 └──────────────────────┘
 ```
 
@@ -93,12 +94,14 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 | ④ QPMN 取消 | 見 §5 QPMN 端行為。從未推送 QPMN（無 `store_order_id`）的訂單直接跳過外部呼叫，本地照常取消 | — |
 | ⑤ 狀態落庫 | `record_status_change()` 將狀態設為 `CANCELLED` 並寫入帶 `WARNING` 級別的 `order_cancelled` 日誌 | — |
 | ⑥ 郵件通知 | `enqueue_status_change_email()` 派發 WARNING 級通知（CANCELLED 不在 `EMAIL_MUTED_STATUSES` 靜音集），收件人取決於該 client 的 `notification_config.warning` 配置；未配置則記錄 `skipped` | — |
-| ⑦ 成功響應 | 返回 `CancelledOrderResponse`：`{"success": true, "message": "Order cancelled successfully", "order_id": <內部訂單ID>}` | — |
+| ⑦ 成功響應 | 返回 SiteFlow 取消格式（`VfsOrderCancelByIdResponse`，兩個取消入口共用）：`{"destination": {"name": <destination 名>, "id": <內部訂單ID>}, "orderData": {"sourceOrderId": <VFS 原始提交 id>, "status": "cancelled"}}` | — |
 
 > **注意**：直接取消路徑（本入口）通知策略（`initiated_by="vfs"`）：
-> **只推送 VFS postback**（`notify_vfs`），**絕不推送 OMS**（`notify_oms` 不派發，
-> 會寫入一條 `SKIPPED` 的 OMS 出站日誌標記，防止 QPMN `order_item_canceled`
-> 回顯時回填 OMS 通道）；另發送內部郵件通知。
+> **對外通知**：取消事件**不再推送任何 postback**——OMS 一律不推（`notify_oms`
+> 不派發，會寫入一條 `SKIPPED` 的 OMS 出站日誌標記，防止 QPMN
+> `order_item_canceled` 回顯時回填 OMS 通道）；VFS postback 僅攜帶 `shipped`
+> 狀態（任務層 guard 單點攔截其他狀態，出站日誌標 `SKIPPED` 留審計）；另發送
+> 內部郵件通知。
 > 若 QPMN 在 API 取消後回推 `order_item_canceled` 事件，因訂單已處於終端狀態
 > `CANCELLED`（`CANCELLED → CANCELLED` 不是合法轉移），webhook 會以
 > `Invalid transition` 為由 SKIPPED，不會產生重複的對外通知（會觸發一條
