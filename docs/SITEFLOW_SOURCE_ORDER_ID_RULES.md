@@ -184,10 +184,10 @@ OMS 以 `orderNo`（= 平台的 source order id）識別訂單，網關內部 `o
 |------|------|
 | 前任已取消 + 活躍新單，`order_data.sourceOrderId` 一致 | 解析到活躍新單 → 執行取消（200） |
 | 主單號命中但 `sourceOrderId` 不一致（設計變更產生的新 shipment） | 404 — 活躍新單不受觸碰 |
-| 重試「已取消訂單」的取消（id 一致） | 409 Conflict（歷史行為保留） |
+| 重試「已取消訂單」的取消（id 一致） | 400 + code 215「Order already cancelled or shipped」（2026-12 起與 cancel-by-order-id 統一，原 409 已廢棄） |
 | 完全無匹配 | 404 NotFound |
 
-已取消行保留為第二候選的原因：讓「取消一個已取消訂單」維持歷史 409 語義而非 404。live 優先是 TI-93 修復 — 修復前 `.first()` 的命中順序取決於資料庫行序，已取消前任可能贏得匹配。
+已取消行保留為第二候選的原因：讓「取消一個已取消訂單」維持 400/215 拒絕語義而非 404。live 優先是 TI-93 修復 — 修復前 `.first()` 的命中順序取決於資料庫行序，已取消前任可能贏得匹配。
 
 ### 5.3 OMS 取消 / 退貨（[`app/api/oms.py:118-133`](../app/api/oms.py)）
 
@@ -232,7 +232,7 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 | 3 | 舊單未取消時重提 | `...001_S1000021` | — | 400 重複（`check_duplicate` 命中活躍行） |
 | 4 | 取消舊 shipment（id 一致） | `...001_S0000001` | 命中 `...001` 活躍新單且 `order_data.sourceOrderId` 一致 | 取消活躍新單 |
 | 5 | 取消舊 shipment（id 不一致） | `...001_S0000001` | 命中 `...001` 活躍新單但 `order_data.sourceOrderId = ...001_S1000021` | 404 — 新 shipment 訂單不受觸碰 |
-| 6 | 重試已取消訂單的取消 | `...001_S0000001` | 命中已取消行（id 一致） | 409 Conflict |
+| 6 | 重試已取消訂單的取消 | `...001_S0000001` | 命中已取消行（id 一致） | 400 + code 215 |
 | 7 | 內容更新重建 | —（PUT by UUID） | `...001` 不變 | 原單取消、新單 version+1，`order_data.sourceOrderId` = 主單號 |
 | 8 | Parallel card 提交（舊規則） | `CN-...-2_S1055552` | 完整 id 原樣 | 需 `CN-...-1_S1055552` 已存在且已取消，否則 400 |
 | 9 | 無尾碼 id 提交 | `...001` | `...001` | 直通（與 #1 落在同一存儲鍵上） |
@@ -246,6 +246,6 @@ OMS 側以 `source_order_id` 查找時同樣**排除 CANCELLED 與軟刪除行**
 
 1. **`_S<shipment>` 尾碼只是傳輸態**：存儲鍵（`source_order_id`）永遠是主單號（base card）；原始提交 id 完整保存在 `order_data.sourceOrderId`
 2. **CANCELLED / ERRORED / 軟刪除釋放 `source_order_id`**：配合「先取消後重建」的設計變更語義；但 QPMN 側單號（`-vN`）仍保持跨取消唯一
-3. **取消查找 live 優先**：任何時候以 sourceOrderId 反查訂單，活躍行優先於已取消行；已取消行僅用於維持 409 歷史語義
+3. **取消查找 live 優先**：任何時候以 sourceOrderId 反查訂單，活躍行優先於已取消行；已取消行僅用於維持 400/215 拒絕語義（而非 404）
 4. **一致性校驗防誤傷**：主單號命中後必須核對 `order_data.sourceOrderId`，確保取消請求指向的 shipment 與命中的訂單是同一個
 5. **Parallel card 自成體系**：完整 id（`{base}-{N}_S{ship}`）既是存儲鍵也是版本鏈載體；所有跨訂單繼承（地址、barcode、parent store_order_id）都通過 base 部分解析。**新規則（packType）提交的卡在入庫時即被構造成同一形態**，下游對兩種來源一視同仁；狀態通知（OMS orderNo）一律帶完整尾碼

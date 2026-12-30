@@ -50,7 +50,7 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 │ ③ 本地狀態檢查               │  status ∈ NON_CANCELLABLE_STATUSES？
 │    （見 §3 狀態對照表）      │
 └──────────┬───────────────────┘
-           │ 不可取消 → 寫 cancel_rejected 日誌 → 409 Conflict
+           │ 不可取消 → 寫 cancel_rejected 日誌 → 400 code 215
            ▼
 ┌──────────────────────────────────────────────┐
 │ ④ 呼叫 QPMN 取消 API                         │
@@ -90,7 +90,7 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 |------|------|----------|
 | ① 認證 | 驗證 `X-Oneflow-Authorization` 等 HMAC 簽名頭（含 300 秒防重放窗口）；按 token 解析 client 的 `store_id` 用於訂單隔離 | 401 |
 | ② 查找訂單 | 以 `source_account + source_order_id` 查詢，若認證方有 `store_id` 則附加過濾（多租戶隔離，看不到別的店鋪訂單） | 404 NotFound |
-| ③ 狀態預檢 | 訂單狀態在 `NON_CANCELLABLE_STATUSES` 中則拒絕，寫入 `cancel_rejected` 日誌後拋 `OrderNotCancellableError` | 409 Conflict |
+| ③ 狀態預檢 | 訂單狀態在 `NON_CANCELLABLE_STATUSES` 中則拒絕，寫入 `cancel_rejected` 日誌後拋 `OrderNotCancellableError` | 400 code 215 |
 | ④ QPMN 取消 | 見 §5 QPMN 端行為。從未推送 QPMN（無 `store_order_id`）的訂單直接跳過外部呼叫，本地照常取消 | — |
 | ⑤ 狀態落庫 | `record_status_change()` 將狀態設為 `CANCELLED` 並寫入帶 `WARNING` 級別的 `order_cancelled` 日誌 | — |
 | ⑥ 郵件通知 | `enqueue_status_change_email()` 派發 WARNING 級通知（CANCELLED 不在 `EMAIL_MUTED_STATUSES` 靜音集），收件人取決於該 client 的 `notification_config.warning` 配置；未配置則記錄 `skipped` | — |
@@ -137,12 +137,12 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 > 可取消」的限制已按需求解除）；`SHIPMENT_CANCELLABLE_STATUSES` 內部取消
 > （平行卡級聯、內容更新重建）同樣走 shipment-cancel。
 
-### 3.2 拒絕取消的狀態（5 個，返回 409 Conflict）
+### 3.2 拒絕取消的狀態（5 個，返回 400 + code 215）
 
 | 內部狀態 | 對外狀態 | 拒絕原因 |
 |----------|----------|----------|
 | `SHIPPED` | `shipped` | 已出貨（終端狀態） |
-| `CANCELLED` | `cancelled` | 已是取消終端狀態（冪等重複請求也返回 409） |
+| `CANCELLED` | `cancelled` | 已是取消終端狀態（冪等重複請求也返回 400/215） |
 | `RETURNING` | `returning` | 退貨流程中 |
 | `RETURN_COMPLETED` | `returncompleted` | 退貨完成 |
 | `REFUNDED` | `shipped` | 已退款（終端狀態；退款由 platform refund API 套用） |
@@ -163,39 +163,45 @@ HTTP 200 且 `success=true` 時才會轉為 `CANCELLED`（從未推送 QPMN 的�
 
 ---
 
-## 4. 錯誤響應格式（SiteFlow 兼容）
+## 4. 錯誤響應格式（ofError 信封，兩個 VFS 取消入口統一）
 
-所有錯誤遵循 HP SiteFlow 格式（由 `_siteflow_error()` 構造，
-經 `app/main.py` 的 exception handler 原樣輸出）：
+兩個取消入口（`PUT /api/order/{source_account}/{source_order_id}/cancel` 與
+`PUT /api/order/{order_id}/cancel`）的錯誤響應使用**同一格式**——ofError 信封
+（與訂單創建錯誤同構，由 `_vfs_cancel_error()` 構造），狀態不允許取消時帶
+專用 code 215：
 
 ```json
 {
   "success": false,
   "error": {
-    "message": "Cannot cancel order with status 'printready'.",
-    "name": "Conflict",
-    "code": 409
+    "ofError": true,
+    "statusCode": 400,
+    "code": 215,
+    "message": "Order already cancelled or shipped"
   }
 }
 ```
 
-| HTTP Code | Error Name | 場景 |
-|-----------|------------|------|
-| 401 | Unauthorized | OneFlow HMAC 認證失敗 |
-| 404 | NotFound | 訂單不存在或不屬於該 store（訪問被拒） |
-| 409 | Conflict | 訂單狀態不允許取消（見 §3.2） |
-| 502 | BadGateway | QPMN 取消 API 呼叫失敗（詳見 §5.2） |
-| 500 | InternalServerError | 未預期的內部錯誤（自動 rollback 後返回） |
+| HTTP Code | code | 場景 |
+|-----------|------|------|
+| 401 | — | OneFlow HMAC 認證失敗 |
+| 400 | 215 | 訂單狀態不允許取消（見 §3.2；已取消冪等重試同樣返回 215） |
+| 404 | 404 | 訂單不存在或不屬於該 store（訪問被拒） |
+| 502 | 502 | QPMN 取消 API 呼叫失敗（詳見 §5.2） |
+| 500 | 500 | 未預期的內部錯誤（自動 rollback 後返回） |
 
-成功響應：
+成功響應（兩入口同構，SiteFlow 取消格式）：
 
 ```json
 {
-  "success": true,
-  "message": "Order cancelled successfully",
-  "order_id": "ord_xxxxxxxx"
+  "destination": {"name": "qp", "id": "1def8250-1828-4d53-a5be-ac92926d7e9e"},
+  "orderData": {"sourceOrderId": "UK-1273003-S_S1222704", "status": "cancelled"}
 }
 ```
+
+> 歷史說明：§3.2 拒絕取消曾返回 409 Conflict（SiteFlow name/message/code 格式），
+> 2026-12 起兩個 VFS 取消入口統一為 400 + code 215 固定文案。OMS 取消端點
+> （`/api/oms/order/{id}/cancel`）仍維持自己的 409 語義，不受影響。
 
 ---
 
